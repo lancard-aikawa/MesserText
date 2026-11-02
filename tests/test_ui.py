@@ -331,23 +331,140 @@ class UiTest(unittest.TestCase):
         w.vault.restore_version(n, dlg.chosen)
         self.assertEqual(n.body, "old body")
 
+    def _second_launch(self, name: str) -> bool:
+        """2 つ目の起動の代わり。別のプロセスで _activate_running を呼び、こちらはイベントを回して応える。"""
+        import subprocess
+        import sys
+
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        code = ("import sys; sys.path.insert(0, sys.argv[2]); from PySide6.QtCore import QCoreApplication; "
+                "a = QCoreApplication([]); from messertext.app import _activate_running; "
+                "print(_activate_running(sys.argv[1]))")
+        proc = subprocess.Popen([sys.executable, "-c", code, name, src], stdout=subprocess.PIPE, text=True)
+        while proc.poll() is None:
+            app.processEvents()
+            time.sleep(0.01)
+        return proc.stdout.read().strip() == "True"
+
     def test_second_launch_brings_first_to_front(self):
         from messertext import app as app_mod
 
         name = app_mod.server_name(self.vpath) + "-test"
-        self.assertFalse(app_mod._activate_running(name))
+        self.assertFalse(self._second_launch(name))  # 誰もいなければ、ふつうに起動する
         w = self.make_window()
         called = []
         w.bring_to_front = lambda: called.append(1)
         server = app_mod._listen(name, w)
         self.addCleanup(server.close)
-        self.assertTrue(app_mod._activate_running(name))
+        self.assertTrue(self._second_launch(name))
         for _ in range(50):
             app.processEvents()
             if called:
                 break
             time.sleep(0.02)
         self.assertTrue(called)
+
+    def test_second_launch_ignores_a_pipe_that_lies_about_its_pid(self):
+        # 予想できる名前を先に名乗られても、持ち主を確かめて、偽物なら従わずに起動する（2026-11-02 の指摘）
+        from PySide6.QtNetwork import QLocalServer
+
+        from messertext import app as app_mod
+
+        name = app_mod.server_name(self.vpath) + "-squat"
+        fake = QLocalServer()
+        self.addCleanup(fake.close)
+
+        def on_connect():
+            conn = fake.nextPendingConnection()
+            conn.write(b"4\n")  # 自分ではない PID を名乗る
+            conn.flush()
+
+        fake.newConnection.connect(on_connect)
+        self.assertTrue(fake.listen(name))
+        self.assertFalse(self._second_launch(name))
+
+    def _open(self, w, note):
+        w.table.selectRow(w.model.row_of(note.id))
+        if w.current is not note:
+            w._load_note(note)
+
+    def test_undo_survives_switching_notes(self):
+        # 別のメモを開くと、元に戻すの履歴が消えていた（2026-11-02）
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "a", "")
+        b = self.add(w, "b", "")
+        w.list_btn.click()
+        self._open(w, a)
+        w.editor.insertPlainText("typed in a")
+        self._open(w, b)
+        self._open(w, a)
+        self.assertEqual(w.editor.toPlainText(), "typed in a")
+        self.assertTrue(w.editor.document().isUndoAvailable())
+        w.editor.undo()
+        self.assertEqual(a.body, "")  # 戻した結果もメモに入る
+
+    def test_cursor_position_is_remembered(self):
+        from PySide6.QtGui import QTextCursor
+
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "a", "line1\nline2\nline3")
+        b = self.add(w, "b", "x")
+        w.list_btn.click()
+        self._open(w, a)
+        c = w.editor.textCursor()
+        c.setPosition(8)
+        w.editor.setTextCursor(c)
+        self._open(w, b)
+        self._open(w, a)
+        self.assertEqual(w.editor.textCursor().position(), 8)
+        # 閉じて開き直しても覚えている（設定に位置の数字だけを書く）
+        w.save_now()
+        w.close()
+        self.assertNotIn("line1", (self.dir / "config.json").read_text(encoding="utf-8"))
+        w2 = MainWindow(self.cfg, self.vpath)
+        self.addCleanup(w2.close)
+        w2.gate.password.setText("pass1234")
+        w2.gate.submit_btn.click()
+        w2.list_btn.click()
+        w2._load_note(w2.vault.get(a.id))
+        self.assertEqual(w2.editor.textCursor().position(), 8)
+
+    def test_external_change_is_undoable(self):
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "a", "mine")
+        w.save_now()
+        time.sleep(0.01)
+        other = Vault.open(self.vpath, "pass1234")
+        other.get(a.id).body = "theirs"
+        other.touch(other.get(a.id))
+        other.save()
+        w._check_disk()
+        self.assertEqual(w.editor.toPlainText(), "theirs")
+        w.editor.undo()
+        self.assertEqual(w.editor.toPlainText(), "mine")
+
+    def test_lock_drops_documents(self):
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "a", "secret text")
+        self.assertTrue(w._docs)
+        w.lock()
+        self.assertEqual(len(w._docs), 0)
+        self.assertEqual(w.editor.toPlainText(), "")
+
+    def test_whitespace_marks_paint(self):
+        w = self.make_window()
+        w.resize(900, 500)
+        w.show()
+        self.create(w)
+        self.add(w, "a", "全角　空白\n\tタブ\n行末  ")
+        app.processEvents()
+        w.editor.grab()  # 描いても落ちない
+        w.toggle_whitespace(False)
+        self.assertFalse(w.editor.show_whitespace)
 
     def test_refilter_keeps_undo(self):
         w = self.make_window()

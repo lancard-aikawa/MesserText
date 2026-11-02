@@ -73,6 +73,26 @@ def replace_all(text: str, opts: FindOptions, replacement: str) -> tuple[str, in
     return rx.sub(counting, text), count
 
 
+_TRAILING_WS = re.compile(r"[ \t　]+$")
+
+
+def whitespace_marks(line: str) -> list[tuple[int, str, bool]]:
+    """1 行のうち印を付ける空白: (位置, 種類, 行末か)。種類は "zenkaku"（全角スペース）・"tab"・"space"。
+    半角スペースは行末にあるときだけ（文中の半角スペースまで印を付けるとうるさい）。"""
+    m = _TRAILING_WS.search(line)
+    trail_from = m.start() if m else len(line)
+    out = []
+    for i, ch in enumerate(line):
+        trailing = i >= trail_from
+        if ch == "　":
+            out.append((i, "zenkaku", trailing))
+        elif ch == "\t":
+            out.append((i, "tab", trailing))
+        elif ch == " " and trailing:
+            out.append((i, "space", True))
+    return out
+
+
 def to_utf16(text: str, positions: list[int]) -> list[int]:
     """コードポイントの位置（昇順）を UTF-16 の位置に直す。"""
     if text.isascii() or all(ord(c) < 0x10000 for c in text):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
 )
-from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -64,6 +65,8 @@ TAB_ALL = "\0all"
 TAB_TRASH = "\0trash"
 SAVE_DELAY_MS = 800
 DISK_CHECK_MS = 3000
+DOC_CACHE_LIMIT = 30  # 元に戻すの履歴を持っておくメモの数（最近開いた順）
+CURSOR_MEMORY_LIMIT = 500  # カーソル位置を覚えておくメモの数
 BUSY_MESSAGE = ("この保管庫は別の MesserText で開いています。そちらを閉じてから、もう一度押してください"
                 "（同じ保管庫を 2 つで書くと、後から保存した方が前の変更を消します）")
 
@@ -211,6 +214,10 @@ class MainWindow(QMainWindow):
         self.disk_timer = QTimer(self, interval=DISK_CHECK_MS, timeout=self._check_disk)
         self.disk_timer.start()
         self.vault_lock: VaultLock | None = None
+        self._docs: OrderedDict = OrderedDict()  # メモの id → 文書（最近開いたもの）
+        self._blank_doc = self.editor.make_document("")  # メモを開いていないとき
+        self._cursors: OrderedDict = OrderedDict()  # メモの id → カーソルとスクロールの位置
+        self.editor.set_show_whitespace(self.config["show_whitespace"])
         self._activity = _ActivityFilter(self._touch_activity)
         QApplication.instance().installEventFilter(self._activity)
 
@@ -566,6 +573,9 @@ class MainWindow(QMainWindow):
             QKeySequence.StandardKey.ZoomOut)
         act(v, "元の大きさ", lambda: self.editor.set_font_px(DEFAULT_PX), "Ctrl+0")
         v.addSeparator()
+        self.ws_act = act(v, "空白を表示", self.toggle_whitespace, None, checkable=True)
+        self.ws_act.setChecked(self.config["show_whitespace"])
+        self.ws_act.setToolTip("全角スペースは点線の四角、タブは矢印、行末の空白は薄い赤")
         self.ruler_act = act(v, "目盛りを表示", self.toggle_ruler, None, checkable=True)
         self.ruler_act.setChecked(self.config["ruler"])
         act(v, "縦線の位置（n 文字目）…", self.set_ruler_columns)
@@ -685,6 +695,7 @@ class MainWindow(QMainWindow):
 
     def _enter(self, vault: Vault) -> None:
         self.vault = vault
+        self._load_cursors()
         if self.remember_path:
             self.config["vault_path"] = str(self.vault_path)
             self.config.save()
@@ -766,8 +777,10 @@ class MainWindow(QMainWindow):
         if not self.vault:
             return
         self.save_now()
+        self._save_cursors()
         self.findbar.close_bar()
         self._load_note(None)
+        self._drop_docs()  # ロック中に中身を持ち続けない
         self.model.set_hits([])
         self.vault = None
         self._show_gate("unlock", locked=True)
@@ -830,6 +843,9 @@ class MainWindow(QMainWindow):
             return
         if self.vault:
             self.save_now()
+            self._save_cursors()
+        self._load_note(None)
+        self._drop_docs()
         self._release_lock()
         self.vault_path = Path(path)
         self.remember_path = True  # メニューで選んだものは次の起動でも開く
@@ -904,11 +920,8 @@ class MainWindow(QMainWindow):
         if cur is not None and cur.id in res.removed_ids:
             self._load_note(None)
         elif cur is not None and cur.id in res.changed_ids:
-            pos = self.editor.textCursor().position()
-            self._load_note(cur)
-            c = self.editor.textCursor()
-            c.setPosition(min(pos, len(self.editor.toPlainText())))
-            self.editor.setTextCursor(c)
+            self._load_note(cur)  # 外の中身は元に戻せる形で入り、カーソル位置も戻る
+        self._drop_docs(keep={n.id for n in self.vault.notes})
         self._rebuild_tabs()
         self._rebuild_category_combo()
         self._rebuild_side_lists()
@@ -936,6 +949,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             saved = f"\n\nここでの内容を別のファイルに残せませんでした: {exc}"
         self._load_note(None)
+        self._drop_docs()
         self.model.set_hits([])
         self.vault = None
         self._show_gate("unlock")
@@ -959,6 +973,8 @@ class MainWindow(QMainWindow):
         self.side_panel.setVisible(True)
         self.list_panel.setVisible(True)
         self.config["splitter"] = bytes(self.splitter.saveState().toBase64()).decode("ascii")
+        if self.vault:
+            self._save_cursors()
         self.config.save()
         self._release_lock()
         super().closeEvent(event)
@@ -1335,7 +1351,75 @@ class MainWindow(QMainWindow):
         self._load_note(note)
         self.set_list_visible(False)
 
+    # ---- メモごとの文書（元に戻すの履歴）とカーソル位置 --------------------
+
+    def _doc_for(self, note: Note):
+        """メモの文書。前に開いていれば同じ文書を使うので、元に戻すの履歴が残る（2026-11-02）。
+        外での変更や履歴から戻したときは中身がずれているので、元に戻せる形で入れ替える。"""
+        doc = self._docs.get(note.id)
+        if doc is None:
+            doc = self.editor.make_document(note.body)
+            self._docs[note.id] = doc
+        elif doc.toPlainText() != note.body:
+            c = QTextCursor(doc)
+            c.beginEditBlock()
+            c.select(QTextCursor.SelectionType.Document)
+            c.insertText(note.body)
+            c.endEditBlock()
+        self._docs.move_to_end(note.id)
+        while len(self._docs) > DOC_CACHE_LIMIT:
+            _, old = self._docs.popitem(last=False)
+            if old is not self.editor.document():
+                old.deleteLater()
+        return doc
+
+    def _drop_docs(self, keep: set | None = None) -> None:
+        """文書を捨てる（ロック・保管庫の切り替え・完全に削除したとき）。keep の id は残す。"""
+        for nid in [i for i in self._docs if keep is None or i not in keep]:
+            doc = self._docs.pop(nid)
+            if doc is self.editor.document():
+                self.editor.show_document(self._blank_doc)
+            doc.deleteLater()
+
+    def _remember_cursor(self) -> None:
+        note = self.current
+        if note is None or self.editor.document() is not self._docs.get(note.id):
+            return
+        c = self.editor.textCursor()
+        self._cursors[note.id] = [c.position(), c.anchor(), self.editor.verticalScrollBar().value(),
+                                  self.editor.horizontalScrollBar().value()]
+        self._cursors.move_to_end(note.id)
+        while len(self._cursors) > CURSOR_MEMORY_LIMIT:
+            self._cursors.popitem(last=False)
+
+    def _restore_cursor(self, note: Note) -> None:
+        saved = self._cursors.get(note.id)
+        c = self.editor.textCursor()
+        if not saved:
+            c.setPosition(0)
+            self.editor.setTextCursor(c)
+            return
+        last = self.editor.document().characterCount() - 1
+        pos, anchor, vs, hs = (list(saved) + [0, 0, 0, 0])[:4]
+        c.setPosition(max(0, min(anchor, last)))
+        c.setPosition(max(0, min(pos, last)), QTextCursor.MoveMode.KeepAnchor)
+        self.editor.setTextCursor(c)
+        self.editor.verticalScrollBar().setValue(vs)
+        self.editor.horizontalScrollBar().setValue(hs)
+
+    def _load_cursors(self) -> None:
+        saved = self.config["cursor_positions"].get(self.config.vault_id(self.vault_path), {})
+        self._cursors = OrderedDict(saved)
+
+    def _save_cursors(self) -> None:
+        self._remember_cursor()
+        allpos = dict(self.config["cursor_positions"])
+        allpos[self.config.vault_id(self.vault_path)] = dict(self._cursors)
+        self.config["cursor_positions"] = allpos
+        self.config.save()
+
     def _load_note(self, note: Note | None) -> None:
+        self._remember_cursor()
         self._loading = True
         try:
             self.current = note
@@ -1344,12 +1428,13 @@ class MainWindow(QMainWindow):
             if note is None:
                 self.findbar.hide()
                 self.title_edit.clear()
-                self.editor.clear()
+                self.editor.show_document(self._blank_doc)
                 self.body_stack.setCurrentIndex(0)
                 self._update_pos()
                 return
             self.title_edit.setText(note.title)
-            self.editor.setPlainText(note.body)
+            self.editor.show_document(self._doc_for(note))
+            self._restore_cursor(note)
             self._sync_meta_from_note()
             in_trash = bool(note.deleted)
             self.trash_btn.setVisible(not in_trash)
@@ -1511,8 +1596,8 @@ class MainWindow(QMainWindow):
 
     def _next_after_remove(self) -> None:
         row = self.table.currentIndex().row()
-        self.current = None
         self._load_note(None)
+        self._drop_docs(keep={n.id for n in self.vault.notes})  # 完全に削除したメモの文書を捨てる
         self._rebuild_tabs()
         self._rebuild_side_lists()
         self.refilter()
@@ -1547,6 +1632,11 @@ class MainWindow(QMainWindow):
     def _on_zoom(self, px: int) -> None:
         self.config["font_px"] = px
         self.status.showMessage(f"文字の大きさ {px}px", 1500)
+
+    def toggle_whitespace(self, on: bool) -> None:
+        self.editor.set_show_whitespace(on)
+        self.config["show_whitespace"] = on
+        self.config.save()
 
     def toggle_ruler(self, on: bool) -> None:
         self.editor.set_ruler(on)

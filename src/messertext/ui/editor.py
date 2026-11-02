@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -17,9 +17,11 @@ from PySide6.QtGui import (
     QPen,
     QShortcut,
     QTextCursor,
+    QTextDocument,
     QTextFormat,
 )
 from PySide6.QtWidgets import (
+    QPlainTextDocumentLayout,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -103,6 +105,7 @@ class TextEditor(QPlainTextEdit):
         super().__init__(parent)
         self.setObjectName("body")  # style.py で等幅フォントを指定する
         self.guide_column = 0  # 縦線を引く桁（0 で引かない）
+        self.show_whitespace = True
         self._ruler_on = False
         self._ruler = _Ruler(self)
         self._ruler.hide()
@@ -174,10 +177,77 @@ class TextEditor(QPlainTextEdit):
             return 1
         return max(1, round(QFontMetricsF(self.font()).horizontalAdvance(text[i]) / self.column_width()))
 
+    # ---- 文書の差し替え（メモごとに元に戻すの履歴を持たせる） --------------
+
+    def make_document(self, text: str) -> QTextDocument:
+        doc = QTextDocument(self)
+        doc.setDocumentLayout(QPlainTextDocumentLayout(doc))
+        doc.setDefaultFont(self.font())
+        doc.setPlainText(text)  # 元に戻すの履歴は空から始まる
+        return doc
+
+    def show_document(self, doc: QTextDocument) -> None:
+        """文書を差し替える。フォント・タブ幅・折り返しは文書側の設定なので、付け直す。"""
+        wrap = self.lineWrapMode()
+        self.setDocument(doc)
+        doc.setDefaultFont(self.font())
+        self.setTabStopDistance(self.column_width() * 4)
+        self.setLineWrapMode(wrap)
+        self._update_margin()
+        self._refresh_selections()
+
+    # ---- 空白の印 ---------------------------------------------------------
+
+    def set_show_whitespace(self, on: bool) -> None:
+        self.show_whitespace = on
+        self.viewport().update()
+
+    def _char_rect(self, block, pos16: int):
+        c = QTextCursor(block)
+        c.setPosition(block.position() + pos16)
+        return self.cursorRect(c)
+
+    def _paint_whitespace(self, p: QPainter) -> None:
+        """全角スペースは点線の四角、タブは矢印、行末の空白は薄い赤。値をコピーしたときに混じる空白に気づけるように。"""
+        block = self.firstVisibleBlock()
+        bottom = self.viewport().height()
+        box_pen = QPen(QColor("#5f86d0"))
+        box_pen.setStyle(Qt.PenStyle.DotLine)
+        tab_pen = QPen(QColor("#a8aeb8"))
+        trail = QColor(229, 57, 53, 45)
+        while block.isValid():
+            top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
+            if top > bottom:
+                break
+            text = block.text()
+            marks = textops.whitespace_marks(text) if block.isVisible() else []
+            if marks:
+                starts = textops.to_utf16(text, [i for i, _, _ in marks])
+                for (i, kind, trailing), s16 in zip(marks, starts):
+                    r1 = self._char_rect(block, s16)
+                    r2 = self._char_rect(block, s16 + 1)  # 空白は UTF-16 で 1 単位
+                    x2 = r2.left() if r2.top() == r1.top() else r1.left() + self.column_width()
+                    rect = QRectF(r1.left(), r1.top(), max(2.0, x2 - r1.left()), r1.height())
+                    if trailing:
+                        p.fillRect(rect, trail)
+                    if kind == "zenkaku":
+                        p.setPen(box_pen)
+                        p.drawRect(rect.adjusted(1.5, 2.5, -1.5, -2.5))
+                    elif kind == "tab":
+                        p.setPen(tab_pen)
+                        y = rect.center().y()
+                        x1, x2 = rect.left() + 2, min(rect.right() - 2, rect.left() + 2 + self.column_width() * 2)
+                        p.drawLine(QPointF(x1, y), QPointF(x2, y))
+                        p.drawLine(QPointF(x2 - 3, y - 3), QPointF(x2, y))
+                        p.drawLine(QPointF(x2 - 3, y + 3), QPointF(x2, y))
+            block = block.next()
+
     def paintEvent(self, event):
         super().paintEvent(event)
+        p = QPainter(self.viewport())
+        if self.show_whitespace:
+            self._paint_whitespace(p)
         if self.guide_column > 0:
-            p = QPainter(self.viewport())
             pen = QPen(QColor("#e8a6a3"))
             pen.setStyle(Qt.PenStyle.DashLine)
             p.setPen(pen)

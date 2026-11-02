@@ -22,6 +22,9 @@ DEFAULTS = {
     "geometry": "",
     "splitter": "",
     "remembered": {},  # 保管庫の絶対パス（小文字）→ DPAPI で包んだ鍵（base64）
+    "show_whitespace": True,  # 全角スペース・タブ・行末の空白に印を付ける
+    # 保管庫 → {メモの id: [カーソル, 選択の起点, 縦スクロール, 横スクロール]}。位置の数字だけで中身は書かない
+    "cursor_positions": {},
 }
 
 
@@ -62,6 +65,8 @@ class Config:
     @staticmethod
     def _vault_id(vault_path: Path) -> str:
         return str(Path(vault_path).resolve()).lower()
+
+    vault_id = _vault_id
 
     def remember_key(self, vault_path: Path, key: bytes) -> None:
         wrapped = dpapi.protect(key)

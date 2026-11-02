@@ -227,6 +227,15 @@ class TextOpsTest(unittest.TestCase):
         with self.assertRaises(re.error):
             textops.find_all("x", FindOptions("(", regex=True))
 
+    def test_whitespace_marks(self):
+        m = textops.whitespace_marks
+        self.assertEqual(m("a　b"), [(1, "zenkaku", False)])
+        self.assertEqual(m("a\tb"), [(1, "tab", False)])
+        self.assertEqual(m("a b"), [])  # 文中の半角スペースには付けない
+        self.assertEqual(m("ab  "), [(2, "space", True), (3, "space", True)])
+        self.assertEqual(m("pw　"), [(2, "zenkaku", True)])
+        self.assertEqual(m(""), [])
+
     def test_utf16(self):
         t = "a😀b😀c"
         self.assertEqual(textops.to_utf16(t, [0, 1, 2, 3, 4]), [0, 1, 3, 4, 6])

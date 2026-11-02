@@ -40,36 +40,78 @@ def server_name(vault_path: Path) -> str:
     return "MesserText-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
+def _pipe_server_ok(sock: QLocalSocket, claimed_pid: int) -> bool:
+    """パイプの持ち主が、名乗ったプロセスで、自分と同じログインのセッションにいるか。
+    名前は予想できるので、別のユーザーや別のプログラムが先に名乗ると、確かめないまま「動いている」と
+    思い込んで起動しなくなる（2026-11-02 のセキュリティ確認の指摘）。確かめられなければ偽とする。"""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.windll.kernel32
+    real = wintypes.ULONG(0)
+    handle = wintypes.HANDLE(int(sock.socketDescriptor()))
+    if not k32.GetNamedPipeServerProcessId(handle, ctypes.byref(real)) or real.value != claimed_pid:
+        return False
+    mine, theirs = wintypes.DWORD(0), wintypes.DWORD(0)
+    if not k32.ProcessIdToSessionId(os.getpid(), ctypes.byref(mine)):
+        return False
+    if not k32.ProcessIdToSessionId(real.value, ctypes.byref(theirs)):
+        return False
+    return mine.value == theirs.value
+
+
 def _activate_running(name: str) -> bool:
-    """同じ保管庫の MesserText が動いていれば、その窓を前に出してもらって True を返す。"""
+    """同じ保管庫の MesserText が動いていれば、その窓を前に出してもらって True を返す。
+    相手は、つながると自分の PID を送ってくる。確かめられた相手にだけ「前に出して」と送る。"""
     sock = QLocalSocket()
     sock.connectToServer(name)
     if not sock.waitForConnected(500):
         return False
-    if sys.platform == "win32":
-        import ctypes
-
+    try:
+        if not sock.waitForReadyRead(1000):
+            return False
         try:
-            ctypes.windll.user32.AllowSetForegroundWindow(-1)  # 相手が窓を前に出せるように
-        except (AttributeError, OSError):
-            pass
-    sock.write(b"show\n")
-    sock.waitForBytesWritten(500)
-    sock.disconnectFromServer()
-    return True
+            pid = int(bytes(sock.readLine()).strip())
+        except ValueError:
+            return False
+        if not _pipe_server_ok(sock, pid):
+            return False
+        if sys.platform == "win32":
+            import ctypes
+
+            try:
+                ctypes.windll.user32.AllowSetForegroundWindow(pid)  # その相手にだけ、窓を前に出すのを許す
+            except (AttributeError, OSError):
+                pass
+        sock.write(b"show\n")
+        sock.waitForBytesWritten(500)
+        return True
+    finally:
+        sock.disconnectFromServer()
 
 
 def _listen(name: str, win: MainWindow) -> QLocalServer:
     server = QLocalServer(win)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)  # 自分のユーザーだけがつなげる
     QLocalServer.removeServer(name)
 
     def on_connect():
-        # つながったこと自体を「前に出して」の合図にする。readyRead を待つと、つなぐ前に届いた
-        # データでは鳴らず、窓が出てこなかった（テストで見つけた）
         conn = server.nextPendingConnection()
-        if conn is not None:
-            conn.disconnected.connect(conn.deleteLater)
-        win.bring_to_front()
+        if conn is None:
+            return
+        conn.disconnected.connect(conn.deleteLater)
+
+        def on_read():
+            if b"show" in bytes(conn.readAll()):
+                win.bring_to_front()
+
+        conn.readyRead.connect(on_read)
+        conn.write(f"{os.getpid()}\n".encode("ascii"))
+        conn.flush()
+        if conn.bytesAvailable():  # つなぐ前に届いていた分（readyRead は鳴らない）
+            on_read()
 
     server.newConnection.connect(on_connect)
     server.listen(name)
