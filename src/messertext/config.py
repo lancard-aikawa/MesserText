@@ -23,6 +23,7 @@ DEFAULTS = {
     "splitter": "",
     "remembered": {},  # 保管庫の絶対パス（小文字）→ DPAPI で包んだ鍵（base64）
     "show_whitespace": True,  # 全角スペース・タブ・行末の空白に印を付ける
+    "vertical_rotate_latin": False,  # 縦書きで半角の英数字を寝かせる（既定は 1 字ずつ立てる）
     # 保管庫 → {メモの id: [カーソル, 選択の起点, 縦スクロール, 横スクロール]}。位置の数字だけで中身は書かない
     "cursor_positions": {},
 }

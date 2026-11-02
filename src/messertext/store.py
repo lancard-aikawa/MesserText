@@ -47,6 +47,8 @@ class Note:
     date: str = field(default_factory=today_iso)  # YYYY-MM-DD。利用者が変えられる「メモの日付」
     secret: bool = False
     pinned: bool = False
+    # 縦書きで表示する。形式の版は上げない（古い版は読み捨てるだけで開ける。古い版で保存すると印が消える）
+    vertical: bool = False
     created: str = field(default_factory=now_iso)
     updated: str = field(default_factory=now_iso)
     deleted: str = ""  # 空でなければゴミ箱の中（削除した時刻）

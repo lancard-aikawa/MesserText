@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from messertext import crypto
@@ -465,6 +466,74 @@ class UiTest(unittest.TestCase):
         w.editor.grab()  # 描いても落ちない
         w.toggle_whitespace(False)
         self.assertFalse(w.editor.show_whitespace)
+
+    def test_vertical_note_view_and_edit(self):
+        w = self.make_window()
+        w.resize(900, 500)
+        w.show()
+        self.create(w)
+        a = self.add(w, "縦", "吾輩は猫である。\n名前はまだ無い。")
+        b = self.add(w, "横", "ふつうのメモ")
+        w._load_note(a)
+        self.assertFalse(w.mode_btn.isVisible())
+        w.vertical_box.setChecked(True)
+        app.processEvents()
+        self.assertTrue(a.vertical)
+        self.assertIs(w.body_stack.currentWidget(), w.vview)
+        self.assertEqual(w.vview.text(), a.body)
+        self.assertTrue(w.mode_btn.isVisible())
+        self.assertEqual(w.vview.column_count(), 2)  # 1 行（段落）ごとに列を始める
+        w.vview.grab()  # 描いても落ちない
+
+        # 押した字の位置から横書きのエディタで直す。戻すと縦書きの表示に新しい中身が出る
+        猫 = next(c for c in w.vview.cells() if c.text == "猫")
+        r = w.vview.cell_rect(猫)
+        self.assertEqual(w.vview.index_at(r.center() - QPointF(0, 2)), 猫.i)  # マスの上半分は字の前
+        self.assertEqual(w.vview.index_at(r.center() + QPointF(0, 2)), 猫.j)  # 下半分は字の後ろ
+        QTest.mouseDClick(w.vview.viewport(), Qt.MouseButton.LeftButton, pos=(r.center() - QPointF(0, 2)).toPoint())
+        self.assertIs(w.body_stack.currentWidget(), w.editor)
+        self.assertEqual(w.editor.textCursor().position(), 3)
+        w.editor.insertPlainText("黒")
+        w.toggle_vertical_edit()
+        self.assertIs(w.body_stack.currentWidget(), w.vview)
+        self.assertEqual(w.vview.text(), "吾輩は黒猫である。\n名前はまだ無い。")
+
+        # 検索・元に戻すはエディタへ移ってから
+        w._open_find(False)
+        self.assertIs(w.body_stack.currentWidget(), w.editor)
+        w.findbar.close_bar()
+        w.toggle_vertical_edit()
+        undo = next(x for x in w.actions() if x.text() == "元に戻す")
+        undo.trigger()
+        self.assertIs(w.body_stack.currentWidget(), w.editor)
+        self.assertEqual(a.body, "吾輩は猫である。\n名前はまだ無い。")
+
+        # ほかのメモは横書きのまま。戻ってくると縦書きの表示から始まる
+        w._load_note(b)
+        self.assertIs(w.body_stack.currentWidget(), w.editor)
+        w._load_note(a)
+        self.assertIs(w.body_stack.currentWidget(), w.vview)
+
+        # 印は保管庫に残る
+        w.save_now()
+        self.assertTrue(Vault.open(self.vpath, "pass1234").get(a.id).vertical)
+
+    def test_vertical_view_hides_secret_and_clears_on_lock(self):
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "", "hunter2")
+        w.secret_box.setChecked(True)
+        w.vertical_box.setChecked(True)
+        self.assertEqual(w.vview.text(), "hunter2")  # 自分で付けた直後は伏せない
+        self.add(w, "x", "y")
+        w._load_note(a)
+        self.assertIs(w.body_stack.currentWidget(), w.cover)
+        self.assertEqual(w.vview.text(), "")  # 伏せているあいだは縦書きの表示にも置かない
+        w.reveal()
+        self.assertIs(w.body_stack.currentWidget(), w.vview)
+        self.assertEqual(w.vview.text(), "hunter2")
+        w.lock()
+        self.assertEqual(w.vview.text(), "")
 
     def test_refilter_keeps_undo(self):
         w = self.make_window()

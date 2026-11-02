@@ -60,6 +60,7 @@ from .editor import DEFAULT_PX, FindBar, TextEditor, monospace_font
 from .gate import ChangePasswordDialog, GatePage
 from .history import HistoryDialog
 from .style import apply_pointer_cursors
+from .vertical import VerticalView
 
 TAB_ALL = "\0all"
 TAB_TRASH = "\0trash"
@@ -85,7 +86,9 @@ KEYS_HELP = """<b>エディタのキー</b><br>
 Ctrl+F 検索 ／ Ctrl+H 置換 ／ F3・Shift+F3 次・前を検索 ／ Ctrl+G 行へ移動<br>
 Ctrl+D 行（選択）の複製 ／ Ctrl+Shift+K 行の削除 ／ Alt+↑↓ 行の移動<br>
 Tab・Shift+Tab 選択した行の字下げ ／ F5 日時の挿入<br>
-Ctrl+ホイール・Ctrl+＋／－ 文字の大きさ ／ Ctrl+0 元の大きさ<br><br>
+Ctrl+ホイール・Ctrl+＋／－ 文字の大きさ ／ Ctrl+0 元の大きさ<br>
+縦書きのメモ: Ctrl+T 縦書きの表示と編集の切り替え ／ ダブルクリック・Enter その位置から編集 ／
+ホイール・←→・PgUp・PgDn 送る ／ Home 書き出しへ<br><br>
 <b>全体</b><br>
 Ctrl+N 新しいメモ ／ Ctrl+S 保存 ／ Ctrl+L ロック ／ Ctrl+R シークレットの中身を表示<br>
 Ctrl+PgUp・PgDn タブの切り替え<br><br>
@@ -183,6 +186,7 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._keep_current = False
         self._revealed = False
+        self._editing = False  # 縦書きのメモを、いま横書きのエディタで直しているか
         self._last_activity = time.monotonic()
 
         self.setWindowTitle(f"MesserText {version.__version__}")
@@ -385,6 +389,10 @@ class MainWindow(QMainWindow):
         self.secret_box = QCheckBox("シークレット")
         self.secret_box.setToolTip("開いたときに中身を伏せ、一覧にも本文を出しません")
         self.pin_box = QCheckBox("ピン留め")
+        self.vertical_box = QCheckBox("縦書き")
+        self.vertical_box.setToolTip("このメモを縦書きで表示します。直すときは「編集」で横書きのエディタに切り替えます")
+        self.mode_btn = QPushButton("編集")
+        self.mode_btn.setToolTip("縦書きの表示と、横書きのエディタを切り替える（Ctrl+T）")
         self.history_btn = QPushButton("履歴")
         self.history_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
         self.history_btn.setToolTip("このメモの前の版を見る・戻す（Ctrl+Shift+H）")
@@ -404,6 +412,8 @@ class MainWindow(QMainWindow):
         flags = QHBoxLayout()
         flags.addWidget(self.secret_box)
         flags.addWidget(self.pin_box)
+        flags.addWidget(self.vertical_box)
+        flags.addWidget(self.mode_btn)
         flags.addStretch(1)
         flags.addWidget(self.restore_btn)
         flags.addWidget(self.purge_btn)
@@ -444,6 +454,10 @@ class MainWindow(QMainWindow):
         self.body_stack.addWidget(self.placeholder)  # 0
         self.body_stack.addWidget(self.editor)  # 1
         self.body_stack.addWidget(self.cover)  # 2
+        self.vview = VerticalView()
+        self.vview.set_font_px(self.config["font_px"])
+        self.vview.set_upright(not self.config["vertical_rotate_latin"])
+        self.body_stack.addWidget(self.vview)  # 3
         rlay.addWidget(self.meta)
         rlay.addWidget(self.findbar)
         rlay.addWidget(self.body_stack, 1)
@@ -509,6 +523,10 @@ class MainWindow(QMainWindow):
         self.date_edit.dateChanged.connect(self._on_date)
         self.secret_box.toggled.connect(self._on_secret)
         self.pin_box.toggled.connect(self._on_pin)
+        self.vertical_box.toggled.connect(self._on_vertical)
+        self.mode_btn.clicked.connect(self.toggle_vertical_edit)
+        self.vview.editRequested.connect(self._edit_at)
+        self.vview.zoomRequested.connect(lambda d: self.editor.set_font_px(self.editor.font_px() + 2 * d))
         self.trash_btn.clicked.connect(self.trash_current)
         self.history_btn.clicked.connect(self.show_history)
         self.restore_btn.clicked.connect(self.restore_current)
@@ -549,8 +567,8 @@ class MainWindow(QMainWindow):
         act(f, "終了", self.close, "Ctrl+Q")
 
         e = mb.addMenu("編集(&E)")
-        act(e, "元に戻す", lambda: self.editor.undo(), None)
-        act(e, "やり直し", lambda: self.editor.redo(), None)
+        act(e, "元に戻す", self._on_editor(lambda: self.editor.undo()), None)
+        act(e, "やり直し", self._on_editor(lambda: self.editor.redo()), None)
         e.addSeparator()
         act(e, "検索", lambda: self._open_find(False), "Ctrl+F")
         act(e, "置換", lambda: self._open_find(True), "Ctrl+H")
@@ -558,9 +576,9 @@ class MainWindow(QMainWindow):
         act(e, "前を検索", self.findbar.find_prev, "Shift+F3")
         act(e, "行へ移動…", self.go_to_line, "Ctrl+G")
         e.addSeparator()
-        act(e, "行の複製", self.editor.duplicate_lines, "Ctrl+D")
-        act(e, "行の削除", self.editor.delete_lines, "Ctrl+Shift+K")
-        act(e, "日時の挿入", self.editor.insert_datetime, "F5")
+        act(e, "行の複製", self._on_editor(self.editor.duplicate_lines), "Ctrl+D")
+        act(e, "行の削除", self._on_editor(self.editor.delete_lines), "Ctrl+Shift+K")
+        act(e, "日時の挿入", self._on_editor(self.editor.insert_datetime), "F5")
         e.addSeparator()
         act(e, "一覧を出して検索欄へ", self.focus_search, "Ctrl+E")
 
@@ -579,6 +597,8 @@ class MainWindow(QMainWindow):
         self.ruler_act = act(v, "目盛りを表示", self.toggle_ruler, None, checkable=True)
         self.ruler_act.setChecked(self.config["ruler"])
         act(v, "縦線の位置（n 文字目）…", self.set_ruler_columns)
+        self.rotate_latin_act = act(v, "縦書きの半角を寝かせる", self.toggle_rotate_latin, None, checkable=True)
+        self.rotate_latin_act.setChecked(self.config["vertical_rotate_latin"])
         v.addSeparator()
         act(v, "次のタブ", lambda: self._step_tab(1), "Ctrl+PgDown")
         act(v, "前のタブ", lambda: self._step_tab(-1), "Ctrl+PgUp")
@@ -587,6 +607,8 @@ class MainWindow(QMainWindow):
         act(n, "複製", self.duplicate_note, "Ctrl+Shift+D")
         act(n, "ピン留めの切り替え", lambda: self.current and self.pin_box.toggle(), "Ctrl+P")
         act(n, "シークレットの中身を表示", self.reveal, "Ctrl+R")
+        act(n, "縦書きの切り替え", lambda: self.current and self.vertical_box.toggle())
+        act(n, "縦書きの表示と編集の切り替え", self.toggle_vertical_edit, "Ctrl+T")
         act(n, "履歴…", self.show_history, "Ctrl+Shift+H")
         act(n, "ゴミ箱へ", self.trash_current)
 
@@ -750,8 +772,15 @@ class MainWindow(QMainWindow):
             return
         if on:
             self.search_edit.setFocus()
-        elif self.body_stack.currentWidget() is self.cover:
+        else:
+            self._focus_body()
+
+    def _focus_body(self) -> None:
+        w = self.body_stack.currentWidget()
+        if w is self.cover:
             self.reveal_btn.setFocus()
+        elif w is self.vview:
+            self.vview.setFocus()
         else:
             self.editor.setFocus()
 
@@ -1424,11 +1453,14 @@ class MainWindow(QMainWindow):
         try:
             self.current = note
             self._revealed = False
+            self._editing = False
             self.meta.setEnabled(note is not None)
             if note is None:
                 self.findbar.hide()
                 self.title_edit.clear()
                 self.editor.show_document(self._blank_doc)
+                self.vview.clear()  # ロック中に中身を持ち続けない
+                self._update_mode_btn()
                 self.body_stack.setCurrentIndex(0)
                 self._update_pos()
                 return
@@ -1463,6 +1495,7 @@ class MainWindow(QMainWindow):
             self.date_edit.setDate(QDate.fromString(note.date, "yyyy-MM-dd"))
             self.secret_box.setChecked(note.secret)
             self.pin_box.setChecked(note.pinned)
+            self.vertical_box.setChecked(note.vertical)
         finally:
             self._loading = was
 
@@ -1471,14 +1504,72 @@ class MainWindow(QMainWindow):
             self.body_stack.setCurrentIndex(0)
         elif self.current.secret and not self._revealed:
             self.body_stack.setCurrentIndex(2)
+            self.vview.clear()  # 伏せているあいだは縦書きの表示にも中身を置かない
+        elif self.current.vertical and not self._editing:
+            self.vview.set_text(self.editor.toPlainText())
+            self.body_stack.setCurrentIndex(3)
+            self.vview.scroll_to_index(self._cursor_index())
         else:
             self.body_stack.setCurrentIndex(1)
+        self._update_mode_btn()
+
+    def _update_mode_btn(self) -> None:
+        note = self.current
+        self.mode_btn.setVisible(bool(note and note.vertical))
+        if self.body_stack.currentWidget() is self.vview:
+            self.mode_btn.setText("編集")
+            self.mode_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
+        else:
+            self.mode_btn.setText("縦表示")
+            self.mode_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
+        self.mode_btn.setEnabled(self.body_stack.currentWidget() in (self.vview, self.editor))
+
+    def _cursor_index(self) -> int:
+        """エディタのカーソルの位置（コードポイント）。"""
+        text = self.editor.toPlainText()
+        return textops.from_utf16(text, self.editor.textCursor().position())
+
+    def _edit_at(self, index: int) -> None:
+        """縦書きの表示から、横書きのエディタに移って直す。index はコードポイント（-1 ならカーソルのまま）。"""
+        if self.current is None or self.body_stack.currentWidget() is not self.vview:
+            return
+        self._editing = True
+        self._show_body()
+        if index >= 0:
+            text = self.editor.toPlainText()
+            c = self.editor.textCursor()
+            c.setPosition(textops.to_utf16(text, [min(index, len(text))])[0])
+            self.editor.setTextCursor(c)
+            self.editor.centerCursor()
+        self.editor.setFocus()
+
+    def toggle_vertical_edit(self) -> None:
+        if self.current is None or not self.current.vertical:
+            return
+        w = self.body_stack.currentWidget()
+        if w is self.vview:
+            self._edit_at(-1)
+        elif w is self.editor:
+            self._editing = False
+            self._show_body()
+            self.vview.setFocus()
+
+    def _ensure_editing(self) -> None:
+        if self.body_stack.currentWidget() is self.vview:
+            self._edit_at(-1)
+
+    def _on_editor(self, fn):
+        """エディタを操作するメニュー。縦書きの表示中なら、先にエディタへ移る。"""
+        def run():
+            self._ensure_editing()
+            fn()
+        return run
 
     def reveal(self) -> None:
         if self.current and self.current.secret:
             self._revealed = True
             self._show_body()
-            self.editor.setFocus()
+            self._focus_body()
 
     def _changed(self, list_too: bool = True) -> None:
         self.vault.touch(self.current)
@@ -1537,6 +1628,15 @@ class MainWindow(QMainWindow):
         self.current.pinned = on
         self._changed()
         self.refilter()
+
+    def _on_vertical(self, on: bool) -> None:
+        if self._loading or not self.current:
+            return
+        self.current.vertical = on
+        self._editing = False
+        self._changed(list_too=False)
+        self._show_body()
+        self._focus_body()
 
     def show_history(self) -> None:
         note = self.current
@@ -1613,6 +1713,7 @@ class MainWindow(QMainWindow):
         if self.current is None:
             return
         self.reveal()
+        self._ensure_editing()
         self.findbar.open_bar(replace)
 
     def go_to_line(self) -> None:
@@ -1622,6 +1723,7 @@ class MainWindow(QMainWindow):
                                     self.editor.textCursor().blockNumber() + 1, 1, self.editor.blockCount())
         if ok:
             self.reveal()
+            self._ensure_editing()
             self.editor.go_to_line(n)
 
     def toggle_wrap(self, on: bool) -> None:
@@ -1631,11 +1733,17 @@ class MainWindow(QMainWindow):
 
     def _on_zoom(self, px: int) -> None:
         self.config["font_px"] = px
+        self.vview.set_font_px(px)
         self.status.showMessage(f"文字の大きさ {px}px", 1500)
 
     def toggle_whitespace(self, on: bool) -> None:
         self.editor.set_show_whitespace(on)
         self.config["show_whitespace"] = on
+        self.config.save()
+
+    def toggle_rotate_latin(self, on: bool) -> None:
+        self.vview.set_upright(not on)
+        self.config["vertical_rotate_latin"] = on
         self.config.save()
 
     def toggle_ruler(self, on: bool) -> None:
@@ -1668,11 +1776,13 @@ class MainWindow(QMainWindow):
         """一覧の検索語を、開いているメモの本文で薄く色付けする。"""
         if self.current is None:
             self.editor.set_term_spans([])
+            self.vview.set_spans([])
             return
         q = search.parse_query(self.search_edit.text())
         terms = q.positive_terms
         if not terms or "body" not in self.current_filter().search_in:
             self.editor.set_term_spans([])
+            self.vview.set_spans([])
             return
         text = self.editor.toPlainText()
         norm = search.normalize(text)
@@ -1687,6 +1797,9 @@ class MainWindow(QMainWindow):
         flat = [p for s in spans for p in s]
         conv = textops.to_utf16(text, flat)
         self.editor.set_term_spans(list(zip(conv[0::2], conv[1::2])))
+        self.vview.set_spans(spans)
+        if jump and spans and self.body_stack.currentWidget() is self.vview:
+            self.vview.scroll_to_index(spans[0][0])
         if jump and spans and not (self.current.secret and not self._revealed):
             self.editor.select_span(text, *spans[0])
             c = self.editor.textCursor()
