@@ -59,7 +59,57 @@ def _pipe_server_ok(sock: QLocalSocket, claimed_pid: int) -> bool:
         return False
     if not k32.ProcessIdToSessionId(real.value, ctypes.byref(theirs)):
         return False
-    return mine.value == theirs.value
+    if mine.value != theirs.value:
+        return False
+    # 同じセッションでも runas で別のユーザーが動かせるので、持ち主のユーザー（SID）も比べる
+    me = _process_user_sid(os.getpid())
+    return me is not None and me == _process_user_sid(real.value)
+
+
+def _process_user_sid(pid: int) -> str | None:
+    """プロセスを動かしているユーザーの SID（文字列）。調べられなければ None。"""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.windll.kernel32
+    adv = ctypes.windll.advapi32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+
+    PROCESS_QUERY_LIMITED_INFORMATION, TOKEN_QUERY, TOKEN_USER = 0x1000, 0x0008, 1
+    proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not proc:
+        return None
+    token = wintypes.HANDLE()
+    try:
+        if not adv.OpenProcessToken(proc, TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            size = wintypes.DWORD(0)
+            adv.GetTokenInformation(token, TOKEN_USER, None, 0, ctypes.byref(size))
+            if not size.value:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if not adv.GetTokenInformation(token, TOKEN_USER, buf, size, ctypes.byref(size)):
+                return None
+            sid = ctypes.c_void_p.from_buffer(buf).value  # TOKEN_USER の先頭は SID へのポインタ
+            text = wintypes.LPWSTR()
+            if not adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+                return None
+            try:
+                return text.value
+            finally:
+                k32.LocalFree(text)
+        finally:
+            k32.CloseHandle(token)
+    finally:
+        k32.CloseHandle(proc)
 
 
 def _activate_running(name: str) -> bool:

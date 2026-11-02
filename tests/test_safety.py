@@ -191,5 +191,25 @@ class LockTest(Base):
         b.release()
 
 
+@unittest.skipUnless(os.name == "nt", "Windows only")
+class PipeOwnerTest(unittest.TestCase):
+    def test_owner_user_is_compared(self):
+        """2 つ目の起動は、パイプの持ち主が同じユーザーかを SID で確かめる（セッションだけでは runas の別ユーザーを通す）"""
+        import subprocess
+        import sys
+
+        from messertext.app import _process_user_sid
+
+        me = _process_user_sid(os.getpid())
+        self.assertTrue(me and me.startswith("S-1-"))
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        try:
+            self.assertEqual(_process_user_sid(child.pid), me)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertNotEqual(_process_user_sid(4), me)  # System のプロセスは別のユーザー（または開けない）
+
+
 if __name__ == "__main__":
     unittest.main()
