@@ -31,7 +31,17 @@ scripts\build-exe.cmd
 ```
 
 `dist\MesserText\` に `MesserText.exe` と `_internal\` ができる（約 100MB）。**フォルダごと**コピーして使う（onedir。Qt の DLL を差し替えられる形にして LGPL を満たす）。
+同梱したもののライセンスを `dist\MesserText\licenses\` に置き、配る用の `dist\MesserText-<版>-win64.zip` も作る（`scripts/collect_licenses.py`）。
 メモと設定は `%APPDATA%\MesserText` に置くので、作り直しても消えない。
+
+## ダウンロード
+
+[Releases](https://github.com/lancard-aikawa/MesserText/releases) の `MesserText-<版>-win64.zip` を展開し、`MesserText\MesserText.exe` を起動する（Windows 10/11 の 64 ビット）。
+署名していないので、初回は SmartScreen が「Windows によって PC が保護されました」と出す。「詳細情報」→「実行」で起動できる。
+
+## ライセンス
+
+MesserText は MIT（`LICENSE`）。配る形に同梱する Qt / PySide6 は LGPL-3.0 などで、条文と差し替えの手順は zip の `licenses\THIRD-PARTY-NOTICES.md` にある。
 
 ## できること
 

@@ -64,6 +64,14 @@ class VersionTest(unittest.TestCase):
         self.assertIn("messertext\\assets", text)
         self.assertIn("write_build_info.py", text)
 
+    def test_build_ships_licenses(self):
+        """配る zip に MIT と、Qt / PySide6 の LGPL の条文を入れる（公開リリース、2026-11-02）。"""
+        text = (ROOT / "scripts" / "build-exe.cmd").read_text(encoding="ascii")
+        self.assertIn("collect_licenses.py", text)
+        self.assertIn("MIT License", (ROOT / "LICENSE").read_text(encoding="utf-8"))
+        self.assertIn("LESSER GENERAL PUBLIC LICENSE", (ROOT / "licenses" / "LGPL-3.0.txt").read_text(encoding="utf-8"))
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", (ROOT / "licenses" / "GPL-3.0.txt").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
