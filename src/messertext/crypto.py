@@ -28,6 +28,9 @@ HEADER_LEN = len(MAGIC) + 3 + 16 + 12
 DEFAULT_LOG2_N = 16
 DEFAULT_R = 8
 DEFAULT_P = 1
+# ファイルから読む scrypt の値の許す範囲。10 はテスト用の軽い値。メモリは 128*r*N バイト（既定で 64MiB）
+MIN_LOG2_N, MAX_LOG2_N = 10, 20
+MAX_KDF_MEMORY = 512 * 1024 * 1024
 
 
 class WrongPassword(Exception):
@@ -63,6 +66,11 @@ def read_params(blob: bytes) -> KdfParams:
         raise NotAVault("MesserText の保管庫ファイルではありません")
     off = len(MAGIC)
     log2_n, r, p = struct.unpack_from("<BBB", blob, off)
+    # ヘッダは AAD で守っているが、確かめられるのは鍵を作った後。細工・破損したファイルの値で
+    # scrypt を回すと、固まるかメモリを使い切る（2026-11-02 の指摘）。鍵を作る前に範囲を確かめる
+    if not (MIN_LOG2_N <= log2_n <= MAX_LOG2_N and 1 <= r <= 16 and 1 <= p <= 4) or \
+            128 * r * (1 << log2_n) > MAX_KDF_MEMORY:
+        raise NotAVault("保管庫のファイルが壊れているか、MesserText のものではありません（鍵の設定が範囲外）")
     salt = blob[off + 3 : off + 3 + 16]
     return KdfParams(salt=salt, log2_n=log2_n, r=r, p=p)
 

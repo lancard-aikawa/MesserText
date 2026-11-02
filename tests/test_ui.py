@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -263,6 +264,90 @@ class UiTest(unittest.TestCase):
         self.assertTrue(w.gate.password.isVisibleTo(w.gate))
         w.gate.submit_btn.click()
         self.assertIsNone(w.vault)
+
+    def test_secret_body_not_leaked_by_duplicate_or_banner(self):
+        w = self.make_window()
+        self.create(w)
+        s = self.add(w, "", "hunter2\nmore")
+        w.secret_box.setChecked(True)
+        w.duplicate_note()
+        self.assertNotIn("hunter2", w.current.title)
+        w.list_btn.click()
+        w.pinned_only.setChecked(True)  # 開いている複製は絞り込みで外れ、お知らせが出る
+        self.assertTrue(w.hidden_banner.isVisibleTo(w))
+        self.assertNotIn("hunter2", w.hidden_label.text())
+        for r in range(w.model.rowCount()):
+            for c in range(w.model.columnCount()):
+                self.assertNotIn("hunter2", str(w.model.data(w.model.index(r, c))))
+        self.assertTrue(s.secret)
+
+    def test_second_window_cannot_open_same_vault(self):
+        # 同じ保管庫を 2 つで書くと、後から保存した方が前の変更を消した（2026-11-02）
+        w = self.make_window()
+        self.create(w)
+        w2 = MainWindow(self.cfg, self.vpath)
+        self.addCleanup(w2.close)
+        self.assertIsNone(w2.vault)
+        self.assertIn("別の MesserText", w2.gate.error.text())
+        w2.gate.password.setText("pass1234")
+        w2.gate.submit_btn.click()
+        self.assertIsNone(w2.vault)  # パスワードが合っていても開かない
+        w.close()
+        w2.gate.submit_btn.click()  # 閉じたら開ける
+        self.assertIsNotNone(w2.vault)
+
+    def test_external_change_reaches_open_editor(self):
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "a", "first")
+        w.save_now()
+        time.sleep(0.01)
+        other = Vault.open(self.vpath, "pass1234")  # 別の PC（OneDrive）の代わり
+        other.get(a.id).body = "from elsewhere"
+        other.touch(other.get(a.id))
+        other.save()
+        w._check_disk()
+        self.assertIs(w.current, a)
+        self.assertEqual(w.editor.toPlainText(), "from elsewhere")
+
+    def test_history_dialog_masks_secret_and_restores(self):
+        from messertext.ui.history import HistoryDialog
+
+        w = self.make_window()
+        self.create(w)
+        n = self.add(w, "t", "old body")
+        w.save_now()
+        w.editor.setPlainText("new body")
+        w.save_now()
+        self.assertEqual([h["body"] for h in n.history], ["old body"])
+        n.secret = True
+        dlg = HistoryDialog(n, 16, revealed=False)
+        self.assertEqual(dlg.body_stack.currentIndex(), 1)  # 伏せている
+        self.assertNotIn("old body", dlg.view.toPlainText())
+        dlg._reveal()
+        self.assertEqual(dlg.view.toPlainText(), "old body")
+        dlg._restore()
+        self.assertEqual(dlg.chosen["body"], "old body")
+        w.vault.restore_version(n, dlg.chosen)
+        self.assertEqual(n.body, "old body")
+
+    def test_second_launch_brings_first_to_front(self):
+        from messertext import app as app_mod
+
+        name = app_mod.server_name(self.vpath) + "-test"
+        self.assertFalse(app_mod._activate_running(name))
+        w = self.make_window()
+        called = []
+        w.bring_to_front = lambda: called.append(1)
+        server = app_mod._listen(name, w)
+        self.addCleanup(server.close)
+        self.assertTrue(app_mod._activate_running(name))
+        for _ in range(50):
+            app.processEvents()
+            if called:
+                break
+            time.sleep(0.02)
+        self.assertTrue(called)
 
     def test_refilter_keeps_undo(self):
         w = self.make_window()

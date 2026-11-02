@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QStyle,
     QTabBar,
     QTableView,
     QVBoxLayout,
@@ -51,14 +53,19 @@ from PySide6.QtWidgets import (
 
 from .. import crypto, dpapi, search, textops, version
 from ..config import Config
-from ..store import UNCATEGORIZED, Note, Vault, today_iso
+from ..instance import VaultBusy, VaultLock, lock_path
+from ..store import UNCATEGORIZED, Note, Vault, VaultReplaced, today_iso
 from .editor import DEFAULT_PX, FindBar, TextEditor, monospace_font
 from .gate import ChangePasswordDialog, GatePage
+from .history import HistoryDialog
 from .style import apply_pointer_cursors
 
 TAB_ALL = "\0all"
 TAB_TRASH = "\0trash"
 SAVE_DELAY_MS = 800
+DISK_CHECK_MS = 3000
+BUSY_MESSAGE = ("この保管庫は別の MesserText で開いています。そちらを閉じてから、もう一度押してください"
+                "（同じ保管庫を 2 つで書くと、後から保存した方が前の変更を消します）")
 
 SEARCH_HELP = """<b>検索の書き方</b><br>
 <code>りんご みかん</code> … 両方を含む（全角スペースでも可）<br>
@@ -122,7 +129,7 @@ class NotesModel(QAbstractTableModel):
             if col == 3:
                 return n.project
             if col == 4:
-                return n.display_title if not (n.secret and not n.title.strip()) else "(シークレット)"
+                return n.display_title  # シークレットで題が空なら store が伏せる
             if col == 5:
                 return (f"[{hit.match_count}件] " if hit.match_count else "") + hit.snippet
         if role == Qt.ItemDataRole.ToolTipRole and col == 4:
@@ -200,6 +207,10 @@ class MainWindow(QMainWindow):
         self.save_timer = QTimer(self, singleShot=True, interval=SAVE_DELAY_MS, timeout=self.save_now)
         self.lock_timer = QTimer(self, interval=20_000, timeout=self._check_idle)
         self.lock_timer.start()
+        # 外（OneDrive の別の PC など）での書き換えを見に行く
+        self.disk_timer = QTimer(self, interval=DISK_CHECK_MS, timeout=self._check_disk)
+        self.disk_timer.start()
+        self.vault_lock: VaultLock | None = None
         self._activity = _ActivityFilter(self._touch_activity)
         QApplication.instance().installEventFilter(self._activity)
 
@@ -367,6 +378,9 @@ class MainWindow(QMainWindow):
         self.secret_box = QCheckBox("シークレット")
         self.secret_box.setToolTip("開いたときに中身を伏せ、一覧にも本文を出しません")
         self.pin_box = QCheckBox("ピン留め")
+        self.history_btn = QPushButton("履歴")
+        self.history_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
+        self.history_btn.setToolTip("このメモの前の版を見る・戻す（Ctrl+Shift+H）")
         self.trash_btn = QPushButton("ゴミ箱へ")
         self.trash_btn.setObjectName("danger")
         self.restore_btn = QPushButton("元に戻す")
@@ -386,6 +400,7 @@ class MainWindow(QMainWindow):
         flags.addStretch(1)
         flags.addWidget(self.restore_btn)
         flags.addWidget(self.purge_btn)
+        flags.addWidget(self.history_btn)
         flags.addWidget(self.trash_btn)
         g.addLayout(flags, 2, 0, 1, 8)
 
@@ -488,6 +503,7 @@ class MainWindow(QMainWindow):
         self.secret_box.toggled.connect(self._on_secret)
         self.pin_box.toggled.connect(self._on_pin)
         self.trash_btn.clicked.connect(self.trash_current)
+        self.history_btn.clicked.connect(self.show_history)
         self.restore_btn.clicked.connect(self.restore_current)
         self.purge_btn.clicked.connect(self.purge_current)
         self.reveal_btn.clicked.connect(self.reveal)
@@ -561,6 +577,7 @@ class MainWindow(QMainWindow):
         act(n, "複製", self.duplicate_note, "Ctrl+Shift+D")
         act(n, "ピン留めの切り替え", lambda: self.current and self.pin_box.toggle(), "Ctrl+P")
         act(n, "シークレットの中身を表示", self.reveal, "Ctrl+R")
+        act(n, "履歴…", self.show_history, "Ctrl+Shift+H")
         act(n, "ゴミ箱へ", self.trash_current)
 
         h = mb.addMenu("ヘルプ(&H)")
@@ -572,11 +589,42 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 開く・ロック
 
+    # ---- 保管庫のロック（同じ保管庫を 2 つの MesserText で開かせない） --------
+
+    def _acquire_lock(self) -> bool:
+        if self.vault_lock is not None and self.vault_lock.path == lock_path(self.vault_path):
+            return True
+        self._release_lock()
+        lock = VaultLock(self.vault_path)
+        try:
+            lock.acquire()
+        except VaultBusy:
+            return False
+        self.vault_lock = lock
+        return True
+
+    def _release_lock(self) -> None:
+        if self.vault_lock is not None:
+            self.vault_lock.release()
+            self.vault_lock = None
+
+    def bring_to_front(self) -> None:
+        """2 つ目の起動から呼ばれる。"""
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def _start(self) -> None:
         self.vault = None
         self.current = None
         self.model.set_hits([])
         path = self.vault_path
+        if not self._acquire_lock():
+            self._show_gate("unlock" if path.exists() else "create")
+            self.gate.show_error(BUSY_MESSAGE)
+            return
         if path.exists():
             key = self.config.recall_key(path)
             if key:
@@ -599,6 +647,9 @@ class MainWindow(QMainWindow):
 
     def _on_gate_submit(self, password: str, remember: bool) -> None:
         locked = self.gate.locked
+        if not self._acquire_lock():
+            self.gate.show_error(BUSY_MESSAGE)
+            return
         if self.gate.recall:
             key = self.config.recall_key(self.vault_path)
             try:
@@ -779,6 +830,7 @@ class MainWindow(QMainWindow):
             return
         if self.vault:
             self.save_now()
+        self._release_lock()
         self.vault_path = Path(path)
         self.remember_path = True  # メニューで選んだものは次の起動でも開く
         self._start()
@@ -813,12 +865,84 @@ class MainWindow(QMainWindow):
         self.save_timer.stop()
         if self.vault and self.vault.dirty:
             try:
-                self.vault.save()
+                merged = self.vault.save()
+            except VaultReplaced:
+                self._on_vault_replaced()
+                return
             except OSError as exc:
                 self.save_label.setText("保存に失敗")
                 QMessageBox.critical(self, "保存に失敗", f"保存できませんでした。\n{exc}")
                 return
+            if merged:
+                self._apply_merge(merged)
         self._set_saved_label()
+
+    # ---- 外での書き換え ---------------------------------------------------
+
+    def _check_disk(self) -> None:
+        """保管庫が外で書き換えられていたら取り込む。手元に未保存の変更があれば、保存のときに合流する。"""
+        if not self.vault or self.save_timer.isActive():
+            return
+        try:
+            if not self.vault.disk_changed():
+                return
+            if self.vault.dirty:
+                self.save_now()
+                return
+            merged = self.vault.merge_from_disk()
+        except VaultReplaced:
+            self._on_vault_replaced()
+            return
+        except OSError:
+            return  # 同期ソフトが書いている途中など。次の回に見る
+        self._apply_merge(merged)
+        if self.vault.dirty:
+            self.schedule_save()
+
+    def _apply_merge(self, res) -> None:
+        cur = self.current
+        if cur is not None and cur.id in res.removed_ids:
+            self._load_note(None)
+        elif cur is not None and cur.id in res.changed_ids:
+            pos = self.editor.textCursor().position()
+            self._load_note(cur)
+            c = self.editor.textCursor()
+            c.setPosition(min(pos, len(self.editor.toPlainText())))
+            self.editor.setTextCursor(c)
+        self._rebuild_tabs()
+        self._rebuild_category_combo()
+        self._rebuild_side_lists()
+        self.refilter()
+        n = len(res.changed_ids | res.removed_ids)
+        if n or res.conflicts:
+            self.status.showMessage(f"別の場所での変更を取り込みました（{n} 件）", 8000)
+        if res.conflicts:
+            names = "\n".join(f"・{c.display_title}" for c in res.conflicts)
+            QMessageBox.warning(
+                self, "競合",
+                "同じメモが、ここと別の場所の両方で書き換えられていました。\n"
+                "別の場所の内容を採り、ここでの内容は次の別のメモとして残しました（どちらも消していません）。\n\n"
+                + names)
+
+    def _on_vault_replaced(self) -> None:
+        """手元の鍵で読めない形に置き換わった。上書きせず、手元の内容を別のファイルに逃がす。"""
+        self.save_timer.stop()
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = self.vault_path.with_name(f"{self.vault_path.stem}.競合-{stamp}{self.vault_path.suffix}")
+        saved = ""
+        try:
+            self.vault.save_as(dest)
+            saved = f"\n\nここでの内容は上書きせず、次のファイルに残しました（今までのパスワードで開けます）。\n{dest}"
+        except OSError as exc:
+            saved = f"\n\nここでの内容を別のファイルに残せませんでした: {exc}"
+        self._load_note(None)
+        self.model.set_hits([])
+        self.vault = None
+        self._show_gate("unlock")
+        QMessageBox.critical(
+            self, "保管庫が置き換えられました",
+            "保管庫が別の場所でパスワードを変えられたか、別のファイルに置き換えられました。" + saved
+            + "\n\n新しいパスワードで開き直してください。")
 
     def _set_saved_label(self) -> None:
         self.save_label.setText("保存済み" if self.vault and not self.vault.dirty else "未保存")
@@ -836,6 +960,7 @@ class MainWindow(QMainWindow):
         self.list_panel.setVisible(True)
         self.config["splitter"] = bytes(self.splitter.saveState().toBase64()).decode("ascii")
         self.config.save()
+        self._release_lock()
         super().closeEvent(event)
 
     # ================================================================ タブ（カテゴリ）
@@ -1327,6 +1452,26 @@ class MainWindow(QMainWindow):
         self.current.pinned = on
         self._changed()
         self.refilter()
+
+    def show_history(self) -> None:
+        note = self.current
+        if note is None or not self.vault:
+            return
+        self.save_now()  # いまの中身を保存してから比べる
+        if self.vault is None:
+            return
+        revealed = self._revealed or not note.secret
+        dlg = HistoryDialog(note, self.editor.font_px(), revealed, self)
+        if not note.history:
+            self.status.showMessage("このメモにはまだ前の版がありません（書き換えると残ります）", 5000)
+        if dlg.exec() and dlg.chosen is not None:
+            self.vault.restore_version(note, dlg.chosen)
+            self._load_note(note)
+            if revealed:
+                self.reveal()
+            self.model.refresh_note(note.id)
+            self.save_now()
+            self.status.showMessage("前の版に戻しました。戻す前の中身は履歴に残っています", 6000)
 
     def trash_current(self) -> None:
         if not self.current or self.current.deleted:

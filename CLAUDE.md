@@ -5,6 +5,12 @@ PySide6 のデスクトップアプリ。メモとシークレットを、暗号
 - 構成: `crypto.py`（ファイル形式）・`store.py`（保管庫とメモ）・`search.py`（絞り込みと検索語）・`textops.py`（エディタの検索置換。Qt に依存しない）・`ui/`（画面）
 - 実行時の依存は `pyside6-essentials` と `cryptography` だけ。テストは `unittest`（`uv run python -m unittest discover -s tests`）。`tests/test_ui.py` は本物の画面を組んで操作する
 - **メモの中身を平文で書き出すのは「平文でエクスポート」だけ。**設定（`config.json`）やログに本文・タイトル・鍵をそのまま書かない（鍵は DPAPI で包む）
+- **シークレットの本文を、エディタで「表示」した時以外に出さない。**メモの名前は `Note.display_title` を通す（題が空のシークレットは本文 1 行目ではなく「(シークレット)」になる）。複製の名前・お知らせ・確認の画面で本文 1 行目が出ていた（2026-11-02、`test_secret_body_not_leaked_by_duplicate_or_banner`）。本文から名前を作る処理を新しく書かない
+- **データを失わないための 3 つの仕組み（2026-11-02、`tests/test_safety.py`）。保存まわりを触るときは壊さない**
+  - 二重起動: 2 つ目の起動は窓を開かず、`QLocalServer`（保管庫と利用者ごとの名前）で 1 つ目を前に出して終わる（`app.py`）。それでも同じ保管庫に 2 つ目が来たら、`instance.VaultLock`（`<保管庫>.lock` の先頭 1 バイトの OS ロック）で開かせない。2 つで書くと後から保存した方が前の変更を丸ごと消した
+  - 外での書き換え（OneDrive の 2 台など）: `Vault.save` は、ファイルが最後の読み書きから変わっていたら上書きせず `merge_from_disk` で合流する。基準（`_base`）・手元・ファイルの 3 つでメモ単位に決め、両方で変えたメモはファイル側を採って手元を「（競合）」の別のメモで残す。合流で Note を差し替えず `assign` で中身を入れ替える（画面が参照を持っている）。鍵が合わない形に置き換わったら `VaultReplaced` で止め、画面は手元を `<名前>.競合-日時.messer` に逃がす。開いているあいだは `DISK_CHECK_MS` ごとに見に行く
+  - 履歴: 保存のたびに、題か本文が変わったメモの前の版を `Note.history` に積む（`HISTORY_INTERVAL` で間引き、`HISTORY_LIMIT` 版まで）。版を戻すときは、いまの中身も積む。保管庫の形式は 2（history を足した）。`_base` は合流の基準なので、履歴のために書き換えない
+- 保管庫のヘッダの scrypt の値は、鍵を作る前に `crypto.read_params` で範囲を確かめる（細工・破損したファイルで固まる・メモリを使い切るのを防ぐ）。既定の値を変えるときは `MIN_LOG2_N`〜`MAX_LOG2_N` と `MAX_KDF_MEMORY` の中に収める
 - 保管庫の形式を変えるときは `store.FORMAT_VERSION` を上げ、古い版を読めるようにする。知らないキーは読み捨てる（`Note.from_dict`）
 - テストで scrypt を重いまま回さない。`KdfParams.new` を `log2_n=10` に差し替える（`tests/test_core.py` の `FastKdf`）
 - エディタの位置: Qt の `QTextCursor` は UTF-16 単位、Python の文字列はコードポイント単位。`textops.to_utf16` / `from_utf16` を通す（絵文字でずれる）

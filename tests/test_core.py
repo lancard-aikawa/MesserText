@@ -42,6 +42,25 @@ class CryptoTest(unittest.TestCase):
         with self.assertRaises(crypto.WrongPassword):
             crypto.decrypt(bytes(blob), key)
 
+    def test_out_of_range_kdf_params_are_rejected_before_deriving(self):
+        # 細工したヘッダの値で scrypt を回すと固まる・メモリを使い切る（2026-11-02）
+        good = crypto.encrypt(b"x", b"k" * 32, crypto.KdfParams(salt=b"s" * 16, log2_n=10))
+        off = len(crypto.MAGIC)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "v.messer"
+            # 20/8 は 1GiB で上限を超える。9 は下限より下
+            for log2_n, r, p in ((40, 8, 1), (255, 8, 1), (9, 8, 1), (20, 8, 1), (16, 0, 1), (16, 200, 1), (16, 8, 50)):
+                blob = bytearray(good)
+                blob[off:off + 3] = bytes((log2_n, r, p))
+                path.write_bytes(bytes(blob))
+                with self.subTest(log2_n=log2_n, r=r, p=p), mock.patch.object(crypto, "derive_key") as derive:
+                    with self.assertRaises(crypto.NotAVault):
+                        Vault.open(path, "pw")
+                    derive.assert_not_called()
+        self.assertEqual(crypto.read_params(good).log2_n, 10)
+        self.assertEqual(crypto.read_params(
+            crypto.encrypt(b"x", b"k" * 32, crypto.KdfParams.new())).log2_n, crypto.DEFAULT_LOG2_N)
+
     def test_not_a_vault(self):
         with self.assertRaises(crypto.NotAVault):
             crypto.read_params(b"hello world, this is plain text....")
@@ -159,6 +178,15 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(self.titles(secret_only=True), ["API キー"])
         self.assertEqual(self.titles(text="案件A", search_in=("title", "body")), [])
         self.assertEqual(self.titles(text="案件A"), ["サーバ一覧"])
+
+    def test_secret_without_title_never_shows_body(self):
+        # 題の無いシークレットの本文 1 行目が、複製の名前や確認の画面に出ていた（2026-11-02）
+        from messertext.store import SECRET_TITLE, Note
+
+        n = Note(body="hunter2\n2 行目", secret=True)
+        self.assertEqual(n.display_title, SECRET_TITLE)
+        self.assertEqual(Note(body="hunter2", secret=False).display_title, "hunter2")
+        self.assertEqual(Note(title="AWS", body="hunter2", secret=True).display_title, "AWS")
 
     def test_sort_pinned_then_date(self):
         self.assertEqual(self.titles(), ["議事録", "サーバ一覧", "API キー"])
