@@ -1,0 +1,25 @@
+[project]
+name = "messertext"
+version = "0.2.0"
+description = "Messy notes and secrets, sorted by tab, date and project"
+readme = "README.md"
+authors = [
+    { name = "aikawa takamichi" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "cryptography>=50.0.2",
+    "pyside6-essentials>=6.12.0",
+]
+
+[project.gui-scripts]
+messertext = "messertext.app:main"
+
+[build-system]
+requires = ["uv_build>=0.11.23,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+build = [
+    "pyinstaller>=6.22.3",
+]

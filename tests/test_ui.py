@@ -1,0 +1,331 @@
+"""画面を実際に組んで、ひととおり操作する。本物の %APPDATA% は使わない。"""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from messertext import crypto
+from messertext.config import Config
+from messertext.store import Vault
+from messertext.ui.main_window import TAB_TRASH, MainWindow
+from messertext.ui.style import STYLESHEET
+
+app = QApplication.instance() or QApplication([])
+app.setStyle("Fusion")
+app.setStyleSheet(STYLESHEET)
+
+
+class UiTest(unittest.TestCase):
+    def setUp(self):
+        fast = classmethod(lambda cls: cls(salt=os.urandom(16), log2_n=10))
+        p = mock.patch.object(crypto.KdfParams, "new", fast)
+        p.start()
+        self.addCleanup(p.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cfg = Config(self.dir / "config.json")
+        self.vpath = self.dir / "v.messer"
+
+    def make_window(self) -> MainWindow:
+        w = MainWindow(self.cfg, self.vpath)
+        self.addCleanup(w.close)
+        return w
+
+    def create(self, w: MainWindow, password="pass1234"):
+        self.assertEqual(w.gate.mode, "create")
+        w.gate.password.setText(password)
+        w.gate.confirm.setText(password)
+        w.gate.remember.setChecked(False)
+        w.gate.submit_btn.click()
+        self.assertIs(w.stack.currentWidget(), w.work)
+
+    def add(self, w: MainWindow, title, body, project="", tab=None):
+        if tab is not None:
+            w.tabs.setCurrentIndex(tab)
+        w.new_btn.click()
+        w.title_edit.setText(title)
+        w.title_edit.textEdited.emit(title)
+        w.editor.setPlainText(body)
+        if project:
+            w.proj_combo.setEditText(project)
+        return w.current
+
+    def test_full_flow(self):
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "サーバ", "db01 password=hunter2\n旧サーバ", project="案件A", tab=1)
+        self.add(w, "API", "token abc", project="案件B", tab=2)
+        self.add(w, "議事録", "東京駅", tab=3)
+        self.assertEqual(a.category, "メモ")
+        self.assertEqual(a.project, "案件A")
+        w.save_now()
+        self.assertFalse(w.vault.dirty)
+        self.assertNotIn(b"hunter2", self.vpath.read_bytes())
+
+        # 検索: 一覧に日付・カテゴリ・案件が出る
+        w.tabs.setCurrentIndex(0)
+        w.search_edit.setText("hunter2")
+        self.assertEqual(w.model.rowCount(), 1)
+        row = [w.model.data(w.model.index(0, c)) for c in range(6)]
+        self.assertEqual(row[1:5], [a.date, "メモ", "案件A", "サーバ"])
+        self.assertIn("hunter2", row[5])
+        self.assertIs(w.current, a)
+
+        # 案件の複数選択
+        w.search_edit.clear()
+        w._rebuild_side_lists()
+        for i in range(w.project_list.count()):
+            it = w.project_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) in ("案件A", "案件B"):
+                it.setCheckState(Qt.CheckState.Checked)
+        self.assertEqual(w.model.rowCount(), 2)
+        w.clear_filters()
+        self.assertEqual(w.model.rowCount(), 3)
+
+        # エディタの検索・置換（すべて置換は 1 回の Ctrl+Z で戻る）
+        w.table.selectRow(w.model.row_of(a.id))
+        w._open_find(replace=True)
+        w.findbar.find_edit.setText("サーバ")
+        self.assertEqual(w.findbar.count_label.text(), "1 / 1 件")
+        w.findbar.replace_edit.setText("server")
+        w.findbar.replace_all()
+        self.assertEqual(a.body, "db01 password=hunter2\n旧server")
+        w.editor.undo()
+        self.assertEqual(a.body, "db01 password=hunter2\n旧サーバ")
+
+        # シークレットは伏せて開く
+        w.secret_box.setChecked(True)
+        w._load_note(a)
+        self.assertIs(w.body_stack.currentWidget(), w.cover)
+        w.reveal()
+        self.assertIs(w.body_stack.currentWidget(), w.editor)
+
+        # ゴミ箱
+        w.trash_current()
+        self.assertEqual(len(w.vault.live_notes()), 2)
+        for i in range(w.tabs.count()):
+            if w.tabs.tabData(i) == TAB_TRASH:
+                w.tabs.setCurrentIndex(i)
+        self.assertEqual(w.model.rowCount(), 1)
+
+        # ロックと解除
+        w.lock()
+        self.assertIsNone(w.vault)
+        self.assertTrue(w.gate.locked)
+        w.gate.password.setText("wrong")
+        w.gate.submit_btn.click()
+        self.assertIn("違います", w.gate.error.text())
+        w.gate.password.setText("pass1234")
+        w.gate.submit_btn.click()
+        self.assertEqual(len(w.vault.notes), 3)
+
+        # 保存したものを開き直せる
+        w.save_now()
+        self.assertEqual(len(Vault.open(self.vpath, "pass1234").notes), 3)
+
+    def test_vault_option_does_not_change_saved_path(self):
+        # --vault で開いた保管庫を設定に書くと、次の通常起動でそちらが開いてしまう（2026-10-26）
+        self.cfg["vault_path"] = "C:/keep/me.messer"
+        self.cfg.save()
+        w =MainWindow(self.cfg, self.vpath, remember_path=False)
+        self.addCleanup(w.close)
+        self.create(w)
+        self.assertEqual(Config(self.dir / "config.json")["vault_path"], "C:/keep/me.messer")
+
+    def test_list_shows_only_when_needed(self):
+        # 一覧を出しっぱなしにするとエディタが狭い（2026-10-26）。探すときだけ出す
+        w = self.make_window()
+        w.resize(1300, 760)
+        w.show()
+        self.create(w)
+        self.assertTrue(w.list_panel.isVisibleTo(w))  # 開いているメモが無いあいだは出す
+        a = self.add(w, "サーバ", "db01")
+        self.add(w, "議事録", "東京駅")
+        self.assertFalse(w.list_panel.isVisibleTo(w))  # 新しいメモを作ったら隠す
+        self.assertFalse(w.side_panel.isVisibleTo(w))
+        self.assertFalse(w.list_btn.isChecked())
+        app.processEvents()
+        self.assertGreater(w.body_stack.width(), w.width() * 0.8)
+
+        w.search_edit.setText("db01")
+        w.search_edit.textEdited.emit("db01")  # 打ち込んだら出す
+        self.assertTrue(w.list_panel.isVisibleTo(w))
+        self.assertTrue(w.list_btn.isChecked())
+        w.search_edit.returnPressed.emit()  # Enter で先頭を開いて隠す
+        self.assertIs(w.current, a)
+        self.assertFalse(w.list_panel.isVisibleTo(w))
+
+        w.list_btn.click()
+        self.assertTrue(w.list_panel.isVisibleTo(w))
+        w.list_btn.click()
+        self.assertFalse(w.list_panel.isVisibleTo(w))
+
+        w.tabs.setCurrentIndex(2)  # タブを替えたら出す
+        self.assertTrue(w.list_panel.isVisibleTo(w))
+
+        # ロックを解いて入り直したときも、最後に更新したメモを開いて一覧は隠す
+        w.lock()
+        w.gate.password.setText("pass1234")
+        w.gate.submit_btn.click()
+        self.assertEqual(w.current.title, "議事録")
+        self.assertFalse(w.list_panel.isVisibleTo(w))
+
+    def test_start_opens_last_note_without_list(self):
+        # cmd から起動すると一覧が出ていた（2026-10-26）。開いた直後もエディタを広く使う
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "古い", "a")
+        self.add(w, "新しい", "b")
+        w.save_now()
+        w.close()
+        self.cfg.forget_key(self.vpath)
+        w2 = MainWindow(self.cfg, self.vpath)
+        self.addCleanup(w2.close)
+        w2.show()
+        w2.gate.password.setText("pass1234")
+        w2.gate.submit_btn.click()
+        self.assertEqual(w2.current.title, "新しい")
+        self.assertFalse(w2.list_panel.isVisibleTo(w2))
+        self.assertFalse(w2.side_panel.isVisibleTo(w2))
+
+    @unittest.skipUnless(__import__("messertext.dpapi").dpapi.available(), "Windows のみ")
+    def test_tabs_visible_when_opened_by_remembered_key(self):
+        # 記憶した鍵で開くと窓を出す前にタブを作るので、タブ欄が高さ 0 で見えなかった（2026-10-26）
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "a", "x")
+        w.save_now()
+        self.cfg.remember_key(self.vpath, w.vault.key)
+        w.close()
+        w2 = MainWindow(self.cfg, self.vpath)
+        self.addCleanup(w2.close)
+        self.assertIsNotNone(w2.vault)  # パスワード無しで開いた
+        w2.resize(1300, 760)
+        w2.show()
+        for _ in range(10):
+            app.processEvents()
+        self.assertGreater(w2.tabs.height(), 10)
+
+    def test_new_note_is_listed_despite_filters(self):
+        # 「シークレットだけ」などが掛かっていると、保存済みなのに一覧に出なかった（2026-10-26）
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "既存", "x")
+        for setup in (lambda: w.secret_only.setChecked(True),
+                      lambda: w.pinned_only.setChecked(True),
+                      lambda: (w.date_to.setDate(w.date_to.date().addMonths(-2)), w.range_box.setChecked(True))):
+            w.list_btn.click()
+            setup()
+            note = self.add(w, "新規", "y")
+            w.list_btn.click()
+            self.assertNotEqual(w.model.row_of(note.id), -1)
+            self.assertFalse(w.hidden_banner.isVisibleTo(w))
+
+    def test_banner_when_open_note_is_filtered_out(self):
+        w = self.make_window()
+        self.create(w)
+        a = self.add(w, "a", "x")
+        w.list_btn.click()
+        w.secret_only.setChecked(True)  # 開いている a は当てはまらない
+        self.assertEqual(w.model.row_of(a.id), -1)
+        self.assertIs(w.current, a)
+        self.assertTrue(w.hidden_banner.isVisibleTo(w))
+        w.hidden_clear_btn.click()
+        self.assertNotEqual(w.model.row_of(a.id), -1)
+        self.assertFalse(w.hidden_banner.isVisibleTo(w))
+
+    @unittest.skipUnless(__import__("messertext.dpapi").dpapi.available(), "Windows のみ")
+    def test_resume_without_password_when_remembered(self):
+        # 「起動時にパスワードを聞かない」でも、自動ロックからの再開で聞かれた（2026-10-26）
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "a", "x")
+        w.save_now()
+        w.remember_act.setChecked(True)
+        w.toggle_remember(True)
+        w._last_activity -= 3600  # 自動ロック
+        w._check_idle()
+        self.assertIsNone(w.vault)
+        self.assertFalse(w.gate.password.isVisibleTo(w.gate))
+        w.gate.submit_btn.click()  # パスワード無しで開く
+        self.assertIsNotNone(w.vault)
+        self.assertEqual(w.current.title, "a")
+
+        # 記憶をやめたら、再開にはパスワードが要る
+        w.toggle_remember(False)
+        w.lock()
+        self.assertTrue(w.gate.password.isVisibleTo(w.gate))
+        w.gate.submit_btn.click()
+        self.assertIsNone(w.vault)
+
+    def test_refilter_keeps_undo(self):
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "t", "")
+        w.editor.insertPlainText("abc")
+        w.pin_box.setChecked(True)  # 一覧を作り直しても本文を読み直さない
+        self.assertTrue(w.editor.document().isUndoAvailable())
+
+    def test_combo_popups_use_styled_delegate(self):
+        # 編集できない combo の既定（メニュー風の delegate）では、選択中の行が白地に白文字になった（2026-10-26）
+        from PySide6.QtWidgets import QComboBox, QStyledItemDelegate
+
+        w = self.make_window()
+        combos = w.findChildren(QComboBox)
+        self.assertIn(w.cat_combo, combos)
+        for c in combos:
+            with self.subTest(c.objectName() or repr(c)):
+                self.assertIs(type(c.itemDelegate()), QStyledItemDelegate)
+
+    def test_ruler_matches_text_width(self):
+        # 目盛りの 1 桁＝半角 1 文字、全角は 2 桁。奇数ピクセルだと全角が 2 倍にならずずれた（2026-10-26）
+        from PySide6.QtGui import QTextCursor
+
+        w = self.make_window()
+        w.resize(1300, 760)
+        w.show()
+        self.create(w)
+        self.add(w, "t", "abcdefghij\nあいうえお\n\tx")
+        ed = w.editor
+        # QSS の QWidget の font-family が効いて Yu Gothic UI（等幅でない）になっていた
+        from PySide6.QtGui import QFontInfo
+
+        self.assertIn(QFontInfo(ed.font()).family(), ("BIZ UDGothic", "MS Gothic"))
+        self.assertTrue(ed._ruler.isVisible())
+        for px in (11, 12, 15, 16, 22, 30):
+            ed.set_font_px(px)
+            self.assertEqual(ed.font_px() % 2, 0)
+            app.processEvents()
+            for line, cols in ((0, 10), (1, 10), (2, 5)):  # タブは 4 桁、その後の x で 5
+                c = QTextCursor(ed.document().findBlockByNumber(line))
+                c.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+                ed.setTextCursor(c)
+                with self.subTest(px=px, line=line):
+                    self.assertEqual(ed.cursor_display_column(), cols)
+                    self.assertAlmostEqual(ed.cursorRect().left(), ed.column_x(cols), delta=1)
+        ed.set_font_px(16)
+        w.toggle_ruler(False)
+        self.assertFalse(ed._ruler.isVisible())
+
+    def test_line_ops(self):
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "t", "1\n2\n3")
+        w.editor.go_to_line(2)
+        w.editor.duplicate_lines()
+        self.assertEqual(w.editor.toPlainText(), "1\n2\n2\n3")
+        w.editor.delete_lines()
+        self.assertEqual(w.editor.toPlainText(), "1\n2\n3")
+        w.editor.go_to_line(1)
+        w.editor.move_lines(1)
+        self.assertEqual(w.editor.toPlainText(), "2\n1\n3")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,17 @@
+{
+  // 「実行とデバッグ」の ▶ / F5（デバッグあり）/ Ctrl+F5（デバッグなし）で MesserText を起動する。
+  // .venv の Python で src をそのまま動かすので、直したあとは起動し直せば反映される。
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "MesserText",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "messertext",
+      "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole",
+      "justMyCode": true
+    }
+  ]
+}

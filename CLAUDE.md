@@ -1,0 +1,29 @@
+# MesserText
+
+PySide6 のデスクトップアプリ。メモとシークレットを、暗号化した 1 ファイル（保管庫）に置く。
+
+- 構成: `crypto.py`（ファイル形式）・`store.py`（保管庫とメモ）・`search.py`（絞り込みと検索語）・`textops.py`（エディタの検索置換。Qt に依存しない）・`ui/`（画面）
+- 実行時の依存は `pyside6-essentials` と `cryptography` だけ。テストは `unittest`（`uv run python -m unittest discover -s tests`）。`tests/test_ui.py` は本物の画面を組んで操作する
+- **メモの中身を平文で書き出すのは「平文でエクスポート」だけ。**設定（`config.json`）やログに本文・タイトル・鍵をそのまま書かない（鍵は DPAPI で包む）
+- 保管庫の形式を変えるときは `store.FORMAT_VERSION` を上げ、古い版を読めるようにする。知らないキーは読み捨てる（`Note.from_dict`）
+- テストで scrypt を重いまま回さない。`KdfParams.new` を `log2_n=10` に差し替える（`tests/test_core.py` の `FastKdf`）
+- エディタの位置: Qt の `QTextCursor` は UTF-16 単位、Python の文字列はコードポイント単位。`textops.to_utf16` / `from_utf16` を通す（絵文字でずれる）
+- 一覧と絞り込みは常に出さない（出しっぱなしだとエディタが狭い、2026-10-26 の指摘）。出し入れは `set_list_visible` に集め、探す操作（検索欄への入力・タブの切り替え・削除のあと）で出し、開く操作（ダブルクリック・Enter・新しいメモ）で隠す。開いているメモが無いときは隠さない（`test_list_shows_only_when_needed`）
+- **メモが絞り込みで一覧から消えたままにしない。**「シークレットだけ」・期間などが掛かったまま新しいメモを作ると、保存済みなのに一覧に出なかった（2026-10-26）。作るとき（`new_note` / `duplicate_note`）は `_show_even_if_filtered` で当てはまらない絞り込みを外す。開いているメモが絞り込みで外れたら、一覧の上の `hidden_banner` で知らせる。一覧を出すたびに作り直す（`set_list_visible`）
+- テストで `QTest.keyClicks` に日本語を渡さない。プロセスが何も出さずに落ちた（exit 127、2026-10-26）。`setText` と `textEdited.emit` を使う
+- 一覧を作り直す（`refilter`）ときに、開いているメモを `_load_note` で読み直さない。本文を入れ直すと元に戻す履歴とカーソルが消える（`test_refilter_keeps_undo`）
+- 画面の見た目は `ui/style.py`。押せる部品は枠と塗り・hover・指のカーソル（`apply_pointer_cursors`）。新しく作ったダイアログにも `apply_pointer_cursors` をかける
+- **選択の色は QSS で明示する。**QComboBox に背景を付けた QSS の下では、編集できない combo の一覧で選択中の行が白地に白文字になった（2026-10-26）。`apply_pointer_cursors` が combo の delegate を `QStyledItemDelegate` に替えている（`test_combo_popups_use_styled_delegate`）。ポップアップの見た目は `widget.grab()` では写らないので、`combo.view().window().grab()` や `menu.grab()` で確かめる
+- **エディタは等幅（BIZ UDゴシック）で、大きさは偶数ピクセル。**目盛り（1 桁＝半角 1 文字、全角は 2 桁）と縦線がこれを前提にしている。
+  - QSS の `QWidget { font-family }` がエディタにも効き、`setFont` した等幅を Yu Gothic UI で上書きしていた（2026-10-26 まで気づかなかった）。エディタは `objectName="body"` にして QSS で等幅を指定している
+  - ポイントで指定すると、11pt で半角 8px・全角 15px になり 2 倍にならない。偶数ピクセルなら必ず 2 倍（10〜32px で実測）。拡大・縮小は 2px ずつ（`even_px`）
+  - `test_ruler_matches_text_width` が、フォントの種類と、半角・全角・タブの行末が目盛りに合うかを見ている。150% などの拡大率の画面では未確認
+- エディタの選択は非アクティブでも同じ色にしてある（検索バーに入力中も、いまの一致が見えるように）
+- 「この PC で記憶」のときは、ロック（Ctrl+L・自動ロック）からの再開でもパスワードを聞かない（`GatePage.recall`。聞いていたら「再開時に聞かれる」と指摘された、2026-10-26）。記憶した鍵で開ける人は再起動しても開けるので、守りは変わらない。記憶していなければ再開にもパスワードが要る（`test_resume_without_password_when_remembered`）
+- **起動は `run-messertext.cmd`。**`.venv\Scripts\pythonw.exe` も、uv が作る `.venv\Scripts\messertext.exe`（中で .venv の pythonw.exe を呼ぶ）も、黒い窓を出す（2026-10-26。`messertext.exe` 自体の subsystem が GUI でも、子が出す）。cmd は .venv の Python で `sys.base_prefix` の `pythonw.exe` を求め、`scripts/messertext-launch.py`（.venv の site-packages と src を足す）を動かす（`test_launcher_does_not_use_venv_console_launchers`）。確かめるときは、起動後に見えている窓の題名を全部見る（子のプロセスの窓まで）
+- VS Code からは `.vscode/launch.json`（debugpy で `python -m messertext`、`console: internalConsole`）で起動する。コマンドの名前・引数を変えたら launch.json と tasks.json も直す
+- cmd の `for /f ... in ('"%X%" -c "..."')` は先頭の引用符が剥がされて失敗する。`('call "%X%" -c "..."')` と書く
+- 窓を出す前（記憶した鍵で起動したとき）にタブを作り直すと、タブ欄が高さ 0 で残って見えなかった。`_rebuild_tabs` の最後で `updateGeometry()` を呼ぶ（`test_tabs_visible_when_opened_by_remembered_key`）
+- **版は `version.py` の `__version__` と `pyproject.toml` の両方を上げる**（`test_version_matches_pyproject`）。窓の右下と題名、ヘルプ → バージョン情報に、版と「ソースか exe か・いつのコードか」を出す（ソースは src の最終更新時刻、exe は `scripts/write_build_info.py` が書く作成日時とコミット）。「直したのに反映されない」と言われたら、まずここを見てもらう
+- アイコンは `scripts/make_icon.py` で描いて `src/messertext/assets/` に書き出す（手で描かない）。exe には `--icon` で埋め込み、`--add-data` で assets を同梱する。タスクバーで Python の仲間にならないよう、`app.py` が窓を作る前に `SetCurrentProcessExplicitAppUserModelID` を呼ぶ（無いと pythonw 起動のタスクバーが Python のアイコンになる）
+- `scripts/*.cmd` / `*.ps1` を足すなら ASCII だけ・CRLF で書く
