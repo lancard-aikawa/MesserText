@@ -65,6 +65,7 @@ from .vertical import VerticalView
 TAB_ALL = "\0all"
 TAB_TRASH = "\0trash"
 SAVE_DELAY_MS = 800
+NOTE_TAB_PX = 170  # メモのタブに出す題の幅
 DISK_CHECK_MS = 3000
 DOC_CACHE_LIMIT = 30  # 元に戻すの履歴を持っておくメモの数（最近開いた順）
 CURSOR_MEMORY_LIMIT = 500  # カーソル位置を覚えておくメモの数
@@ -86,6 +87,7 @@ KEYS_HELP = """<b>エディタのキー</b><br>
 Ctrl+F 検索 ／ Ctrl+H 置換 ／ F3・Shift+F3 次・前を検索 ／ Ctrl+G 行へ移動<br>
 Ctrl+D 行（選択）の複製 ／ Ctrl+Shift+K 行の削除 ／ Alt+↑↓ 行の移動<br>
 Tab・Shift+Tab 選択した行の字下げ ／ F5 日時の挿入<br>
+Ctrl+クリック リンク（URL）を開く。右クリックでコピーもできる<br>
 Ctrl+ホイール・Ctrl+＋／－ 文字の大きさ ／ Ctrl+0 元の大きさ<br>
 縦書きのメモ: Ctrl+T 縦書きの表示と編集の切り替え ／ ダブルクリック・Enter その位置から編集 ／
 ホイール・←→・PgUp・PgDn 送る ／ Home 書き出しへ<br><br>
@@ -93,6 +95,7 @@ Ctrl+ホイール・Ctrl+＋／－ 文字の大きさ ／ Ctrl+0 元の大きさ
 Ctrl+N 新しいメモ ／ Ctrl+S 保存 ／ Ctrl+L ロック ／ Ctrl+R シークレットの中身を表示<br>
 Ctrl+PgUp・PgDn タブの切り替え<br><br>
 <b>一覧</b><br>
+カテゴリのタブを選ぶと、下の段にそのカテゴリのメモが並ぶ。クリックで開く<br>
 Ctrl+E 一覧を出して検索欄へ ／ Esc 一覧を隠してエディタへ<br>
 一覧の行: クリックで右に表示、ダブルクリック・Enter で開いて一覧を閉じる<br>
 検索欄で Enter … 先頭のメモを開いて一覧を閉じる"""
@@ -271,6 +274,17 @@ class MainWindow(QMainWindow):
         tabrow = QHBoxLayout()
         tabrow.addWidget(self.tabs, 1)
         tabrow.addWidget(self.add_cat_btn)
+
+        # タブの 2 段目: 選んだカテゴリのメモ。1 クリックで開く（一覧を出さずに済む、2026-12-29）
+        self.note_tabs = QTabBar()
+        self.note_tabs.setObjectName("notetabs")
+        self.note_tabs.setExpanding(False)
+        self.note_tabs.setDrawBase(False)
+        self.note_tabs.setUsesScrollButtons(True)
+        self.note_tabs_empty = QLabel("このカテゴリにメモはありません")
+        self.note_tabs_empty.setObjectName("hint")
+        self.note_tabs.hide()
+        self.note_tabs_empty.hide()
 
         # 左: 絞り込み
         side = QWidget()
@@ -477,6 +491,8 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(8, 8, 8, 4)
         lay.addLayout(top)
         lay.addLayout(tabrow)
+        lay.addWidget(self.note_tabs)
+        lay.addWidget(self.note_tabs_empty)
         lay.addWidget(self.splitter, 1)
 
         # ---- つなぐ
@@ -500,6 +516,10 @@ class MainWindow(QMainWindow):
         self.tabs.tabBarDoubleClicked.connect(self._rename_tab_at)
         self.tabs.customContextMenuRequested.connect(self._tab_menu)
         self.add_cat_btn.clicked.connect(self.add_category)
+        # クリックは tabBarClicked で受ける（選択中のタブを押しても currentChanged は出ない）。
+        # currentChanged は矢印キーとホイールの分
+        self.note_tabs.tabBarClicked.connect(self._on_note_tab_clicked)
+        self.note_tabs.currentChanged.connect(self._load_note_tab)
         self.project_list.itemChanged.connect(lambda _: self.refilter())
         self.month_list.itemChanged.connect(lambda _: self.refilter())
         self.proj_clear_btn.clicked.connect(lambda: self._uncheck(self.project_list))
@@ -526,6 +546,8 @@ class MainWindow(QMainWindow):
         self.vertical_box.toggled.connect(self._on_vertical)
         self.mode_btn.clicked.connect(self.toggle_vertical_edit)
         self.vview.editRequested.connect(self._edit_at)
+        self.vview.linkActivated.connect(self._open_link)
+        self.editor.linkActivated.connect(self._open_link)
         self.vview.zoomRequested.connect(lambda d: self.editor.set_font_px(self.editor.font_px() + 2 * d))
         self.trash_btn.clicked.connect(self.trash_current)
         self.history_btn.clicked.connect(self.show_history)
@@ -652,6 +674,7 @@ class MainWindow(QMainWindow):
         self.vault = None
         self.current = None
         self.model.set_hits([])
+        self._rebuild_note_tabs()
         path = self.vault_path
         if not self._acquire_lock():
             self._show_gate("unlock" if path.exists() else "create")
@@ -812,6 +835,7 @@ class MainWindow(QMainWindow):
         self._drop_docs()  # ロック中に中身を持ち続けない
         self.model.set_hits([])
         self.vault = None
+        self._rebuild_note_tabs()  # 題を画面の部品に残さない
         self._show_gate("unlock", locked=True)
 
     def _touch_activity(self) -> None:
@@ -981,6 +1005,7 @@ class MainWindow(QMainWindow):
         self._drop_docs()
         self.model.set_hits([])
         self.vault = None
+        self._rebuild_note_tabs()
         self._show_gate("unlock")
         QMessageBox.critical(
             self, "保管庫が置き換えられました",
@@ -1041,6 +1066,7 @@ class MainWindow(QMainWindow):
         # タブが見えなくなった（2026-10-26）。高さを計り直させる
         self.tabs.updateGeometry()
         self._update_trash_ui()
+        self._rebuild_note_tabs()
 
     def _refresh_tab_counts(self) -> None:
         if self.vault:
@@ -1050,7 +1076,93 @@ class MainWindow(QMainWindow):
         self._update_trash_ui()
         self._rebuild_side_lists()
         self.refilter()
-        self.set_list_visible(True)  # タブを替えるのは探すとき
+        if not self._in_category():
+            self.set_list_visible(True)  # カテゴリなら 2 段目のタブから開けるので、一覧は出さない
+
+    # ---- 2 段目: カテゴリのメモのタブ --------------------------------------
+
+    def _in_category(self) -> bool:
+        return self.vault is not None and self._tab_key() not in (TAB_ALL, TAB_TRASH)
+
+    def _rebuild_note_tabs(self) -> None:
+        """選んだカテゴリのメモを全部出す。絞り込みは掛けない（一覧を隠していると、絞り込みで
+        消えたことに気づけない）。順はピン留め → 日付 → 足した順の新しいもの。更新時刻では
+        並べない（書くたびにタブが動く）。"""
+        bar = self.note_tabs
+        on = self._in_category()
+        notes = [n for n in reversed(self.vault.live_notes()) if n.category == self._tab_key()] if on else []
+        notes.sort(key=lambda n: n.date, reverse=True)
+        notes.sort(key=lambda n: not n.pinned)
+        if [n.id for n in notes] != [bar.tabData(i) for i in range(bar.count())]:
+            bar.blockSignals(True)
+            while bar.count():
+                bar.removeTab(bar.count() - 1)
+            for n in notes:
+                bar.setTabData(bar.addTab(""), n.id)
+            bar.blockSignals(False)
+        for i, n in enumerate(notes):
+            self._label_note_tab(i, n)
+        bar.setVisible(bool(notes))
+        self.note_tabs_empty.setVisible(on and not notes)
+        bar.updateGeometry()
+        self._sync_note_tab()
+
+    def _label_note_tab(self, i: int, note: Note) -> None:
+        bar = self.note_tabs
+        name = note.display_title  # シークレットの本文は出ない
+        mark = ("★" if note.pinned else "") + ("鍵 " if note.secret else "")
+        text = mark + bar.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, NOTE_TAB_PX)
+        text = text.replace("&", "&&")  # & は下線の指定と読まれて消える
+        if bar.tabText(i) != text:
+            bar.setTabText(i, text)
+        bar.setTabToolTip(i, name.replace("&", "&amp;").replace("<", "&lt;"))
+
+    def _sync_note_tab(self) -> None:
+        """開いているメモのタブを選ぶ。この段に無ければ、どれも選んでいない見た目にする。"""
+        bar = self.note_tabs
+        cur = self.current.id if self.current else None
+        i = next((i for i in range(bar.count()) if bar.tabData(i) == cur), -1)
+        if i >= 0:
+            bar.blockSignals(True)
+            bar.setCurrentIndex(i)
+            bar.blockSignals(False)
+        if bar.property("noneOpen") != (i < 0):
+            bar.setProperty("noneOpen", i < 0)
+            bar.style().unpolish(bar)
+            bar.style().polish(bar)
+
+    def _refresh_note(self, note: Note) -> None:
+        """題などが変わったメモの、一覧の行とタブの字を直す。"""
+        self.model.refresh_note(note.id)
+        for i in range(self.note_tabs.count()):
+            if self.note_tabs.tabData(i) == note.id:
+                self._label_note_tab(i, note)
+
+    def _load_note_tab(self, index: int) -> None:
+        if not self.vault or index < 0:
+            return
+        nid = self.note_tabs.tabData(index)
+        note = next((n for n in self.vault.notes if n.id == nid), None)
+        if note is None or note is self.current:
+            return
+        self._load_note(note)
+        row = self.model.row_of(note.id)
+        sm = self.table.selectionModel()
+        sm.blockSignals(True)
+        if row >= 0:
+            self.table.selectRow(row)
+        else:
+            self.table.clearSelection()
+        sm.blockSignals(False)
+        self.table.viewport().update()
+        self._update_hidden_banner()
+        self._update_term_highlight(jump=True)
+
+    def _on_note_tab_clicked(self, index: int) -> None:
+        if index < 0:
+            return
+        self._load_note_tab(index)
+        self.set_list_visible(False, focus=True)
 
     def _step_tab(self, d: int) -> None:
         if self.tabs.count():
@@ -1223,6 +1335,7 @@ class MainWindow(QMainWindow):
         hits = search.apply(self._scope_notes(), flt)
         keep = self.current.id if self.current else None
         self.model.set_hits(hits)
+        self._rebuild_note_tabs()
         total = len(self._scope_notes())
         active = []
         if flt.text.strip():
@@ -1452,6 +1565,7 @@ class MainWindow(QMainWindow):
         self._loading = True
         try:
             self.current = note
+            self._sync_note_tab()
             self._revealed = False
             self._editing = False
             self.meta.setEnabled(note is not None)
@@ -1571,10 +1685,16 @@ class MainWindow(QMainWindow):
             self._show_body()
             self._focus_body()
 
+    def _open_link(self, url: str) -> None:
+        """既定のブラウザで開く。http / https だけ（ほかの形は、別のアプリの起動になりうる）。"""
+        q = QUrl(url)
+        if q.scheme() not in ("http", "https") or not QDesktopServices.openUrl(q):
+            self.status.showMessage("リンクを開けませんでした", 5000)
+
     def _changed(self, list_too: bool = True) -> None:
         self.vault.touch(self.current)
         if list_too:
-            self.model.refresh_note(self.current.id)
+            self._refresh_note(self.current)
         self.schedule_save()
 
     def _on_title(self, text: str) -> None:
@@ -1612,6 +1732,7 @@ class MainWindow(QMainWindow):
             return
         self.current.date = d.toString("yyyy-MM-dd")
         self._changed()
+        self._rebuild_note_tabs()  # 日付の順に並んでいる
         self._rebuild_side_lists()
 
     def _on_secret(self, on: bool) -> None:
@@ -1654,7 +1775,7 @@ class MainWindow(QMainWindow):
             self._load_note(note)
             if revealed:
                 self.reveal()
-            self.model.refresh_note(note.id)
+            self._refresh_note(note)
             self.save_now()
             self.status.showMessage("前の版に戻しました。戻す前の中身は履歴に残っています", 6000)
 

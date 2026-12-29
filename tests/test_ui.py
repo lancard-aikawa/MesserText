@@ -168,7 +168,9 @@ class UiTest(unittest.TestCase):
         w.list_btn.click()
         self.assertFalse(w.list_panel.isVisibleTo(w))
 
-        w.tabs.setCurrentIndex(2)  # タブを替えたら出す
+        w.tabs.setCurrentIndex(2)  # カテゴリなら 2 段目のタブから開けるので、出さない（2026-12-29）
+        self.assertFalse(w.list_panel.isVisibleTo(w))
+        w.tabs.setCurrentIndex(0)  # 「すべて」は 2 段目が無いので出す
         self.assertTrue(w.list_panel.isVisibleTo(w))
 
         # ロックを解いて入り直したときも、最後に更新したメモを開いて一覧は隠す
@@ -583,6 +585,146 @@ class UiTest(unittest.TestCase):
         ed.set_font_px(16)
         w.toggle_ruler(False)
         self.assertFalse(ed._ruler.isVisible())
+
+    def click_note_tab(self, w, i):
+        QTest.mouseClick(w.note_tabs, Qt.MouseButton.LeftButton, pos=w.note_tabs.tabRect(i).center())
+
+    def test_note_tabs_open_with_one_click(self):
+        # カテゴリを選ぶと一覧が出て、そこからダブルクリックで開くのが面倒だった（2026-12-29）
+        w = self.make_window()
+        w.resize(1300, 760)
+        w.show()
+        self.create(w)
+        a = self.add(w, "A & B", "aaa", tab=1)
+        b = self.add(w, "b", "bbb")
+        c = self.add(w, "c", "ccc", tab=2)
+        bar = w.note_tabs
+        ids = lambda: [bar.tabData(i) for i in range(bar.count())]  # noqa: E731
+        self.assertEqual(ids(), [c.id])
+        w.tabs.setCurrentIndex(0)
+        self.assertFalse(bar.isVisibleTo(w))  # 「すべて」には出さない
+        w.tabs.setCurrentIndex(1)
+        self.assertTrue(bar.isVisibleTo(w))
+        app.processEvents()
+        self.assertGreater(bar.height(), 10)
+        self.assertEqual(ids(), [b.id, a.id])  # 新しいものが先
+        self.assertEqual(bar.tabText(1), "A && B")
+        self.assertIs(w.current, c)
+        self.assertTrue(bar.property("noneOpen"))  # 開いているメモは別のカテゴリ
+
+        self.click_note_tab(w, 0)  # Qt の上では選択中のタブ（currentChanged が出ない）でも開く
+        self.assertIs(w.current, b)
+        self.assertFalse(bar.property("noneOpen"))
+        self.assertFalse(w.list_panel.isVisibleTo(w))  # 開いたら一覧は隠す
+        self.click_note_tab(w, 1)
+        self.assertIs(w.current, a)
+        self.assertEqual(w.editor.toPlainText(), "aaa")
+
+        # 書き換えても順は動かず、題はすぐ変わる。ピン留めは先頭へ
+        w.title_edit.setText("改題")
+        w.title_edit.textEdited.emit("改題")
+        self.assertEqual((ids(), bar.tabText(1)), ([b.id, a.id], "改題"))
+        w.pin_box.setChecked(True)
+        self.assertEqual((ids(), bar.currentIndex()), ([a.id, b.id], 0))
+
+        # 絞り込みで消えない
+        w.search_edit.setText("bbb")
+        w.secret_only.setChecked(True)
+        self.assertEqual(len(ids()), 2)
+        w.clear_filters()
+
+        w.tabs.setCurrentIndex(3)
+        self.assertTrue(w.note_tabs_empty.isVisibleTo(w))
+        w.tabs.setCurrentIndex(1)
+        self.click_note_tab(w, 1)
+        w.trash_current()
+        self.assertEqual(ids(), [a.id])
+        w.lock()
+        self.assertEqual(bar.count(), 0)
+
+    def test_note_tabs_scroll_buttons_show_arrows(self):
+        # QToolButton の余白で矢印が消え、白い細い四角になっていた（2026-12-29）
+        from PySide6.QtWidgets import QToolButton
+
+        w = self.make_window()
+        w.resize(900, 600)
+        w.show()
+        self.create(w)
+        for i in range(20):
+            self.add(w, f"長めの題のメモ {i}", "x", tab=1)
+        app.processEvents()
+        w.note_tabs.setCurrentIndex(10)  # 左右どちらにも送れる
+        app.processEvents()
+        buttons = [b for b in w.note_tabs.findChildren(QToolButton) if b.isVisible()]
+        self.assertEqual(len(buttons), 2)
+        for b in buttons:
+            img = b.grab().toImage()
+            mid = [img.pixelColor(x, y).lightness() for x in range(6, img.width() - 6)
+                   for y in range(6, img.height() - 6)]
+            self.assertLess(min(mid), 128)  # 矢印の濃い色がある
+
+    def test_note_tabs_do_not_leak_secret_body(self):
+        w = self.make_window()
+        self.create(w)
+        self.add(w, "", "hunter2", tab=1)
+        self.assertIn("hunter2", w.note_tabs.tabText(0))
+        w.secret_box.setChecked(True)
+        self.assertNotIn("hunter2", w.note_tabs.tabText(0) + w.note_tabs.tabToolTip(0))
+
+    def test_links_open_with_ctrl_click(self):
+        w = self.make_window()
+        w.resize(1300, 760)
+        w.show()
+        self.create(w)
+        note = self.add(w, "t", "😀 見る https://example.com/a。次\n二行目")
+        before = note.updated, note.body
+        app.processEvents()
+        ed = w.editor
+        self.assertEqual([k[2] for k in ed.links()], ["https://example.com/a"])
+        start = ed.links()[0][0]
+        c = ed.textCursor()
+        c.setPosition(start + 3)
+        on = ed.cursorRect(c).center()
+        on.setX(on.x() + 3)
+        c.setPosition(0)
+        off = ed.cursorRect(c).center()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        left = Qt.MouseButton.LeftButton
+        with mock.patch("messertext.ui.main_window.QDesktopServices.openUrl", return_value=True) as op:
+            QTest.mouseClick(ed.viewport(), left, pos=on)  # ふつうのクリックはカーソルを置くだけ
+            QTest.mouseClick(ed.viewport(), left, ctrl, pos=off)
+            far = on + type(on)(600, 0)  # 行の右の余白
+            QTest.mouseClick(ed.viewport(), left, ctrl, pos=far)
+            op.assert_not_called()
+            QTest.mouseClick(ed.viewport(), left, ctrl, pos=on)
+            op.assert_called_once()
+            self.assertEqual(op.call_args[0][0].toString(), "https://example.com/a")
+
+            op.reset_mock()
+            w._open_link("file:///C:/Windows/notepad.exe")
+            op.assert_not_called()
+
+            self.assertEqual((note.updated, note.body), before)  # 色付けやクリックで書き換え扱いにしない
+
+            # 縦書きの表示でも開ける
+            w.vertical_box.setChecked(True)
+            app.processEvents()
+            v = w.vview
+            for upright in (True, False):
+                op.reset_mock()
+                v.set_upright(upright)
+                cell = next(x for x in v.cells() if x.i <= note.body.index("https") + 1 < x.j)
+                QTest.mouseClick(v.viewport(), left, ctrl, pos=v.cell_rect(cell).center().toPoint())
+                op.assert_called_once()
+                self.assertEqual(op.call_args[0][0].toString(), "https://example.com/a")
+            self.assertIs(w.body_stack.currentWidget(), v)
+            v.grab()
+
+        # 書き換えたら探し直す
+        w.vertical_box.setChecked(False)
+        ed.selectAll()
+        ed.insertPlainText("x")
+        self.assertEqual(ed.links(), [])
 
     def test_line_ops(self):
         w = self.make_window()

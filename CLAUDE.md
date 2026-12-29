@@ -19,7 +19,9 @@ PySide6 のデスクトップアプリ。メモとシークレットを、暗号
 - 保管庫の形式を変えるときは `store.FORMAT_VERSION` を上げ、古い版を読めるようにする。知らないキーは読み捨てる（`Note.from_dict`）
 - テストで scrypt を重いまま回さない。`KdfParams.new` を `log2_n=10` に差し替える（`tests/test_core.py` の `FastKdf`）
 - エディタの位置: Qt の `QTextCursor` は UTF-16 単位、Python の文字列はコードポイント単位。`textops.to_utf16` / `from_utf16` を通す（絵文字でずれる）
-- 一覧と絞り込みは常に出さない（出しっぱなしだとエディタが狭い、2026-10-26 の指摘）。出し入れは `set_list_visible` に集め、探す操作（検索欄への入力・タブの切り替え・削除のあと）で出し、開く操作（ダブルクリック・Enter・新しいメモ）で隠す。開いているメモが無いときは隠さない（`test_list_shows_only_when_needed`）
+- 一覧と絞り込みは常に出さない（出しっぱなしだとエディタが狭い、2026-10-26 の指摘）。出し入れは `set_list_visible` に集め、探す操作（検索欄への入力・「すべて」「ゴミ箱」のタブ・削除のあと）で出し、開く操作（ダブルクリック・Enter・メモのタブ・新しいメモ）で隠す。開いているメモが無いときは隠さない（`test_list_shows_only_when_needed`）
+- **カテゴリを選ぶと、2 段目にそのカテゴリのメモのタブ（`note_tabs`）を出す。**一覧から開くのが面倒だった（2026-12-29）。だからカテゴリのタブでは一覧を出さない。絞り込みは掛けず全部出す（一覧を隠していると消えたことに気づけない）。更新時刻では並べない（書くたびに動く）。QTabBar は未選択にできないので、開いているメモがこの段に無いときは `noneOpen` で選択の見た目を消し、クリックは `tabBarClicked` で受ける。題を変える処理は `_refresh_note` を通す。ロックで空にする（`test_note_tabs_open_with_one_click`）
+- **リンクは `textops.find_urls` で決め、http / https だけを開く**（`_open_link`。file: などは別のアプリの起動になりうる）。エディタの色付けは ExtraSelection で行う。QSyntaxHighlighter は使わない（色を付けるだけで `textChanged` が出て、更新日時が変わるおそれがある）。日本語は空白なしで続くので、URL は ASCII の字だけ拾う
 - **メモが絞り込みで一覧から消えたままにしない。**「シークレットだけ」・期間などが掛かったまま新しいメモを作ると、保存済みなのに一覧に出なかった（2026-10-26）。作るとき（`new_note` / `duplicate_note`）は `_show_even_if_filtered` で当てはまらない絞り込みを外す。開いているメモが絞り込みで外れたら、一覧の上の `hidden_banner` で知らせる。一覧を出すたびに作り直す（`set_list_visible`）
 - テストで `QTest.keyClicks` に日本語を渡さない。プロセスが何も出さずに落ちた（exit 127、2026-10-26）。`setText` と `textEdited.emit` を使う
 - 一覧を作り直す（`refilter`）ときに、開いているメモを `_load_note` で読み直さない。本文を入れ直すと元に戻す履歴とカーソルが消える（`test_refilter_keeps_undo`）
@@ -38,3 +40,5 @@ PySide6 のデスクトップアプリ。メモとシークレットを、暗号
 - **版は `version.py` の `__version__` と `pyproject.toml` の両方を上げる**（`test_version_matches_pyproject`）。窓の右下と題名、ヘルプ → バージョン情報に、版と「ソースか exe か・いつのコードか」を出す（ソースは src の最終更新時刻、exe は `scripts/write_build_info.py` が書く作成日時とコミット）。「直したのに反映されない」と言われたら、まずここを見てもらう
 - アイコンは `scripts/make_icon.py` で描いて `src/messertext/assets/` に書き出す（手で描かない）。exe には `--icon` で埋め込み、`--add-data` で assets を同梱する。タスクバーで Python の仲間にならないよう、`app.py` が窓を作る前に `SetCurrentProcessExplicitAppUserModelID` を呼ぶ（無いと pythonw 起動のタスクバーが Python のアイコンになる）
 - `scripts/*.cmd` / `*.ps1` を足すなら ASCII だけ・CRLF で書く
+- **公開リポジトリ（github.com/lancard-aikawa/MesserText、MIT）。**メールは出さない: このリポジトリの `git config user.email` は GitHub の noreply（`6467411+lancard-aikawa@users.noreply.github.com`）にしてあり、`pyproject.toml` の authors にもメールを書かない（2026-11-02、公開の前に履歴ごと書き換えた）。CLAUDE.md も公開されるので、秘密や社内の事情を書かない
+- リリース: 版を上げてコミット → `scripts\build-exe.cmd`（コミットのあとに作る。exe のバージョン情報にコミットが入る）→ `git tag -a v<版>` と push → `gh release create v<版> dist\MesserText-<版>-win64.zip`。zip には `scripts/collect_licenses.py` が MIT と Qt / PySide6 の LGPL の条文・差し替えの手順を入れる（`licenses/` の LGPL-3.0・GPL-3.0 は gnu.org から取った）。依存を足したら `PACKAGES` も直す

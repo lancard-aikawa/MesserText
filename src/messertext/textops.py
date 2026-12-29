@@ -93,6 +93,26 @@ def whitespace_marks(line: str) -> list[tuple[int, str, bool]]:
     return out
 
 
+# 日本語の文は空白で区切らずに続くので（「https://example.com/を見る」）、ASCII の URL の文字だけを拾う
+_URL = re.compile(r"(?<![0-9A-Za-z])https?://[0-9A-Za-z\[][0-9A-Za-z\-._~:/?#\[\]@!$&'()*+,;=%]*", re.IGNORECASE)
+
+
+def find_urls(text: str) -> list[tuple[int, int]]:
+    """本文の http / https の URL の範囲。文の句読点と、対になっていない閉じ括弧は含めない。"""
+    out = []
+    for m in _URL.finditer(text):
+        url = m.group()
+        while url:
+            last = url[-1]
+            if last in ".,:;!?'" or (last == ")" and url.count(")") > url.count("(")) or (
+                    last == "]" and url.count("]") > url.count("[")):
+                url = url[:-1]
+            else:
+                break
+        out.append((m.start(), m.start() + len(url)))
+    return out
+
+
 def to_utf16(text: str, positions: list[int]) -> list[int]:
     """コードポイントの位置（昇順）を UTF-16 の位置に直す。"""
     if text.isascii() or all(ord(c) < 0x10000 for c in text):

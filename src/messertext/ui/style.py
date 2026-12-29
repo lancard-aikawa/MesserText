@@ -49,6 +49,24 @@ QTabBar::tab:selected {{
     border-top: 3px solid {ACCENT};
 }}
 
+/* 入りきらないタブを送るボタン。上の QToolButton の余白のままだと矢印が消える */
+QTabBar::scroller {{ width: 52px; }}
+QTabBar QToolButton {{ padding: 0; }}
+/* 2 段目: 選んだカテゴリのメモ。1 段目より小さく、下に線を引いて段の違いを見せる */
+QTabBar#notetabs::tab {{
+    background: #f3f5f8; padding: 3px 10px; margin-right: 3px; margin-bottom: 2px;
+    border: 1px solid #b6bcc6; border-radius: 4px;
+}}
+QTabBar#notetabs::tab:hover {{ background: #e6eefb; color: #1d2330; border-color: {ACCENT}; }}
+QTabBar#notetabs::tab:selected {{
+    background: #d4e2fa; color: #000000; font-weight: normal; border: 1px solid {ACCENT};
+}}
+/* QTabBar は「どれも選んでいない」にできない。開いているメモがこの段に無いときは、選択の見た目を消す */
+QTabBar#notetabs[noneOpen="true"]::tab:selected {{
+    background: #f3f5f8; color: #5f6672; border-color: #b6bcc6;
+}}
+QTabBar#notetabs[noneOpen="true"]::tab:selected:hover {{ background: #e6eefb; color: #1d2330; border-color: {ACCENT}; }}
+
 QLineEdit, QPlainTextEdit, QComboBox, QDateEdit {{
     border: 1px solid #b6bcc6; border-radius: 4px; background: #ffffff; padding: 3px 5px;
 }}

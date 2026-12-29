@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import math
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
-from PySide6.QtWidgets import QAbstractScrollArea
+from PySide6.QtWidgets import QAbstractScrollArea, QMenu, QToolTip
 
-from .editor import FIND_BG, monospace_font
+from ..textops import find_urls
+from .editor import FIND_BG, LINK_FG, LINK_TIP, add_link_actions, monospace_font
 
 LINE_PITCH = 1.75  # 列の間隔（文字の大きさの倍）
 HANG = set("、。，．､｡")  # 列の頭に来たら前の列にぶら下げる
@@ -126,6 +128,7 @@ class VerticalView(QAbstractScrollArea):
 
     editRequested = Signal(int)  # 編集を始める位置（コードポイント。-1 ならエディタのカーソルのまま）
     zoomRequested = Signal(int)  # +1 で大きく、-1 で小さく
+    linkActivated = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -141,6 +144,9 @@ class VerticalView(QAbstractScrollArea):
         self.setToolTip("縦書きの表示です。ダブルクリック・Enter でその位置から編集します")
         self._text = ""
         self._spans: list[tuple[int, int]] = []
+        self._links: list[tuple[int, int]] = []  # URL の範囲（コードポイント）
+        self._pressed_link: tuple[int, int] | None = None
+        self.viewport().setMouseTracking(True)
         self._cells: list[Cell] = []
         self._cols = 1
         self._upright = True
@@ -168,6 +174,7 @@ class VerticalView(QAbstractScrollArea):
     def set_text(self, text: str) -> None:
         if text != self._text:
             self._text = text
+            self._links = find_urls(text)
             self._relayout()
 
     def text(self) -> str:
@@ -181,6 +188,8 @@ class VerticalView(QAbstractScrollArea):
     def clear(self) -> None:
         self._text = ""
         self._spans = []
+        self._links = []
+        self._pressed_link = None
         self._relayout()
 
     # ---- 並べ方 ---------------------------------------------------------------
@@ -263,12 +272,16 @@ class VerticalView(QAbstractScrollArea):
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         vw = self.viewport().width()
         asc, desc = self._fm.ascent(), self._fm.descent()
-        p.setPen(QColor("#1e1e1e"))
         for c in self._cells_between(0, vw):
             r = self.cell_rect(c)
             self._paint_spans(p, c, r)
             if c.kind == "blank":
                 continue
+            if self._link_of(c.i, c.j):  # 字を青くし、右に線を引く（縦書きの下線にあたる）
+                p.setPen(LINK_FG)
+                p.drawLine(QPointF(r.right() + 1, r.top()), QPointF(r.right() + 1, r.bottom()))
+            else:
+                p.setPen(QColor("#1e1e1e"))
             if c.kind == "up":
                 p.setFont(self._vfont)
                 x, base = r.left(), r.top() + self._em / 2 + (asc - desc) / 2
@@ -361,9 +374,60 @@ class VerticalView(QAbstractScrollArea):
         bar = self.horizontalScrollBar()
         bar.setValue(bar.maximum())
 
+    # ---- リンク ---------------------------------------------------------------
+
+    def _link_of(self, i: int, j: int) -> tuple[int, int] | None:
+        """本文の i〜j にかかるリンク。"""
+        k = bisect_right(self._links, (j - 1, len(self._text))) - 1
+        return self._links[k] if k >= 0 and self._links[k][1] > i else None
+
+    def link_at(self, pt: QPointF) -> tuple[int, int] | None:
+        """画面の点の字がリンクなら、その範囲。字の上でなければ None。"""
+        for c in self._cells_between(pt.x(), pt.x()):
+            r = self.cell_rect(c)
+            if r.contains(pt):
+                if c.kind != "rot" or len(c.text) == 1:
+                    return self._link_of(c.i, c.j)
+                for k in range(len(c.text)):  # 寝かせた続きは、URL でない字も同じマスに入る
+                    if r.top() + self._fm.horizontalAdvance(c.text[:k + 1]) >= pt.y():
+                        return self._link_of(c.i + k, c.i + k + 1)
+        return None
+
+    def viewportEvent(self, e) -> bool:
+        if e.type() == QEvent.Type.ToolTip and self.link_at(QPointF(e.pos())):
+            QToolTip.showText(e.globalPos(), LINK_TIP, self.viewport())
+            return True
+        return super().viewportEvent(e)
+
+    def mouseMoveEvent(self, e) -> None:
+        on = e.modifiers() & Qt.KeyboardModifier.ControlModifier and self.link_at(e.position())
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if on else Qt.CursorShape.IBeamCursor)
+
+    def mousePressEvent(self, e) -> None:
+        self._pressed_link = None
+        if e.button() == Qt.MouseButton.LeftButton and e.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            self._pressed_link = self.link_at(e.position())
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:
+        link, self._pressed_link = self._pressed_link, None
+        if link and self.link_at(e.position()) == link:
+            self.linkActivated.emit(self._text[link[0]:link[1]])
+        super().mouseReleaseEvent(e)
+
+    def contextMenuEvent(self, e) -> None:
+        link = self.link_at(QPointF(e.pos()))
+        if link:
+            menu = QMenu(self)
+            add_link_actions(menu, self._text[link[0]:link[1]], self.linkActivated.emit)
+            menu.exec(e.globalPos())
+            menu.deleteLater()
+
     # ---- 操作 -----------------------------------------------------------------
 
     def mouseDoubleClickEvent(self, e) -> None:
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return  # Ctrl+クリックの続き（リンク）で編集に移らない
         if e.button() == Qt.MouseButton.LeftButton:
             self.editRequested.emit(self.index_at(e.position()))
         else:

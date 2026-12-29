@@ -244,6 +244,24 @@ class TextOpsTest(unittest.TestCase):
 
 
 @unittest.skipUnless(dpapi.available(), "Windows のみ")
+class UrlTest(unittest.TestCase):
+    def urls(self, text):
+        return [text[a:b] for a, b in textops.find_urls(text)]
+
+    def test_find_urls(self):
+        for text, want in (
+            ("詳しくはhttps://example.com/a?b=1&c=%E3%81%82#x。次", ["https://example.com/a?b=1&c=%E3%81%82#x"]),
+            ("「http://localhost:8080/」を見る", ["http://localhost:8080/"]),
+            ("See https://example.com/a. Or HTTPS://EXAMPLE.COM, ok", ["https://example.com/a", "HTTPS://EXAMPLE.COM"]),
+            ("[題](https://example.com/x)", ["https://example.com/x"]),
+            ("https://example.com/a_(b) と (https://example.com/c)", ["https://example.com/a_(b)", "https://example.com/c"]),
+            ("<https://a.jp>\nhttps://b.jp", ["https://a.jp", "https://b.jp"]),
+            ("https:// http file:///C:/x javascript:alert(1) ftp://a.jp xhttps://a.jp", []),
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.urls(text), want)
+
+
 class DpapiTest(unittest.TestCase):
     def test_roundtrip(self):
         wrapped = dpapi.protect(b"\x00key\xff" * 4)

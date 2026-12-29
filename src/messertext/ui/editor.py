@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
+    QCursor,
     QFont,
     QFontDatabase,
     QFontMetricsF,
@@ -23,6 +25,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QPlainTextDocumentLayout,
     QCheckBox,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -30,6 +33,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QTextEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -41,6 +45,22 @@ FIND_BG = QColor("#ffd54f")
 FIND_CURRENT_BG = QColor("#ff9800")
 TERM_BG = QColor("#c8f0c8")
 CURRENT_LINE_BG = QColor("#f2f6fd")
+LINK_FG = QColor("#1a56c4")
+LINK_HOVER_BG = QColor("#d4e2fa")
+LINK_LIMIT = 1000  # 色を付けるリンクの数
+LINK_TIP = "Ctrl+クリックで開く"
+
+
+def add_link_actions(menu, url: str, open_link) -> None:
+    """右クリックのメニューの先頭に、リンクの操作を足す。"""
+    first = menu.actions()[0] if menu.actions() else None
+    for text, slot in (("リンクを開く", lambda: open_link(url)),
+                       ("リンクをコピー", lambda: QApplication.clipboard().setText(url))):
+        a = QAction(text, menu)
+        a.triggered.connect(slot)
+        menu.insertAction(first, a)
+    if first:
+        menu.insertSeparator(first)
 
 
 class _LineNumberArea(QWidget):
@@ -100,6 +120,7 @@ class _Ruler(QWidget):
 
 class TextEditor(QPlainTextEdit):
     zoomChanged = Signal(int)
+    linkActivated = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -113,6 +134,11 @@ class TextEditor(QPlainTextEdit):
         self._find_spans: list[tuple[int, int]] = []  # UTF-16 の位置
         self._term_spans: list[tuple[int, int]] = []
         self._current_find: tuple[int, int] | None = None
+        self._link_cache: tuple = (None, -1, [])  # 文書, その版, [(開始, 終わり, URL)]（UTF-16）
+        self._hover_link: tuple[int, int, str] | None = None
+        self._pressed_link: tuple[int, int, str] | None = None
+        self.viewport().setMouseTracking(True)
+        self.textChanged.connect(self._refresh_selections)
         self.blockCountChanged.connect(self._update_margin)
         self.updateRequest.connect(self._update_numbers)
         self.cursorPositionChanged.connect(self._refresh_selections)
@@ -189,6 +215,8 @@ class TextEditor(QPlainTextEdit):
     def show_document(self, doc: QTextDocument) -> None:
         """文書を差し替える。フォント・タブ幅・折り返しは文書側の設定なので、付け直す。"""
         wrap = self.lineWrapMode()
+        self._hover_link = self._pressed_link = None
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         self.setDocument(doc)
         doc.setDefaultFont(self.font())
         self.setTabStopDistance(self.column_width() * 4)
@@ -311,6 +339,13 @@ class TextEditor(QPlainTextEdit):
         cur.clearSelection()
         line.cursor = cur
         sels.append(line)
+        for link in self.links()[:LINK_LIMIT]:
+            sel = self._span_selection(link[0], link[1], LINK_HOVER_BG)
+            if link != self._hover_link:
+                sel.format.clearBackground()
+            sel.format.setForeground(LINK_FG)
+            sel.format.setFontUnderline(True)
+            sels.append(sel)
         # 数が多いときは見えている範囲の近くだけで十分だが、まずは上限で抑える
         for s, e in self._term_spans[:2000]:
             sels.append(self._span_selection(s, e, TERM_BG))
@@ -319,6 +354,86 @@ class TextEditor(QPlainTextEdit):
         if self._current_find:
             sels.append(self._span_selection(*self._current_find, FIND_CURRENT_BG))
         self.setExtraSelections(sels)
+
+    # ---- リンク -----------------------------------------------------------
+
+    def links(self) -> list[tuple[int, int, str]]:
+        """本文の URL（UTF-16 の位置）。文書が変わったときだけ探し直す。"""
+        doc = self.document()
+        if self._link_cache[0] is not doc or self._link_cache[1] != doc.revision():
+            text = self.toPlainText()
+            spans = textops.find_urls(text)
+            conv = textops.to_utf16(text, [p for s in spans for p in s])
+            found = [(a, b, text[s:e]) for a, b, (s, e) in zip(conv[0::2], conv[1::2], spans)]
+            self._link_cache = (doc, doc.revision(), found)
+        return self._link_cache[2]
+
+    def link_at(self, pos) -> tuple[int, int, str] | None:
+        """viewport の点にあるリンク。行の右の余白など、字の上でない所は None。"""
+        near = self.cursorForPosition(pos).position()
+        for link in self.links():
+            for i in (near - 1, near):
+                if link[0] <= i < link[1]:
+                    c = QTextCursor(self.document())
+                    c.setPosition(i)
+                    r = self.cursorRect(c)
+                    if QRectF(r.left(), r.top(), self.column_width(), r.height()).contains(QPointF(pos)):
+                        return link
+        return None
+
+    def _set_hover_link(self, link, ctrl: bool) -> None:
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if link and ctrl else Qt.CursorShape.IBeamCursor)
+        if link != self._hover_link:
+            self._hover_link = link
+            self._refresh_selections()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            if self.link_at(event.pos()):
+                QToolTip.showText(event.globalPos(), LINK_TIP, self.viewport())
+            else:
+                QToolTip.hideText()
+            return True
+        if event.type() == QEvent.Type.Leave:
+            self._set_hover_link(None, False)
+        return super().viewportEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._pressed_link:
+            return
+        if event.buttons() == Qt.MouseButton.NoButton:
+            self._set_hover_link(self.link_at(event.position().toPoint()),
+                                 bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._pressed_link = None
+        if event.button() == Qt.MouseButton.LeftButton and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            self._pressed_link = self.link_at(event.position().toPoint())
+            if self._pressed_link:
+                return  # カーソルは動かさない
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        link, self._pressed_link = self._pressed_link, None
+        if link:
+            if self.link_at(event.position().toPoint()) == link:
+                self.linkActivated.emit(link[2])
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Control:
+            self._set_hover_link(self._hover_link, False)
+        super().keyReleaseEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = self.createStandardContextMenu()
+        link = self.link_at(event.pos())
+        if link:
+            add_link_actions(menu, link[2], self.linkActivated.emit)
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
     # ---- 拡大・縮小 -------------------------------------------------------
 
@@ -447,6 +562,8 @@ class TextEditor(QPlainTextEdit):
     def keyPressEvent(self, event):
         key = event.key()
         mods = event.modifiers()
+        if key == Qt.Key.Key_Control and self._hover_link:
+            self._set_hover_link(self.link_at(self.viewport().mapFromGlobal(QCursor.pos())), True)
         has_multi = self.textCursor().hasSelection() and " " in self.textCursor().selectedText()
         if key == Qt.Key.Key_Tab and has_multi and not mods & Qt.KeyboardModifier.ControlModifier:
             self.indent()
