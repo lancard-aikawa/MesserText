@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -21,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..store import SECRET_TITLE, Note
-from .editor import monospace_font
+from .editor import PlainTextView, monospace_font
 from .style import apply_pointer_cursors
 
 
@@ -53,7 +52,7 @@ class HistoryDialog(QDialog):
             it.setData(Qt.ItemDataRole.UserRole, h)
             self.list.addItem(it)
 
-        self.view = QPlainTextEdit(readOnly=True)
+        self.view = PlainTextView(readOnly=True)
         self.view.setObjectName("body")
         self.view.setFont(monospace_font(font_px))
         self.view_title = QLabel()

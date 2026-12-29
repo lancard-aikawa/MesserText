@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -118,7 +118,17 @@ class _Ruler(QWidget):
         p.drawLine(0, h - 1, self.width(), h - 1)
 
 
-class TextEditor(QPlainTextEdit):
+class PlainTextView(QPlainTextEdit):
+    """コピーで素の文字だけを渡す。Qt の既定は HTML と Markdown も入れ、1 行が 1 段落になるので、
+    ChatGPT などに貼ると改行が 2 行になった（2026-12-29）。"""
+
+    def createMimeDataFromSelection(self) -> QMimeData:
+        data = QMimeData()
+        data.setText(self.textCursor().selection().toPlainText())
+        return data
+
+
+class TextEditor(PlainTextView):
     zoomChanged = Signal(int)
     linkActivated = Signal(str)
 

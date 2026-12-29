@@ -1,6 +1,6 @@
 [project]
 name = "messertext"
-version = "0.6.0"
+version = "0.6.1"
 description = "Messy notes and secrets, sorted by tab, date and project"
 readme = "README.md"
 authors = [

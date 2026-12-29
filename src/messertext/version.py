@@ -11,7 +11,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 

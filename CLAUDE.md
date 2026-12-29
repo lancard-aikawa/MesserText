@@ -21,6 +21,7 @@ PySide6 のデスクトップアプリ。メモとシークレットを、暗号
 - エディタの位置: Qt の `QTextCursor` は UTF-16 単位、Python の文字列はコードポイント単位。`textops.to_utf16` / `from_utf16` を通す（絵文字でずれる）
 - 一覧と絞り込みは常に出さない（出しっぱなしだとエディタが狭い、2026-10-26 の指摘）。出し入れは `set_list_visible` に集め、探す操作（検索欄への入力・「すべて」「ゴミ箱」のタブ・削除のあと）で出し、開く操作（ダブルクリック・Enter・メモのタブ・新しいメモ）で隠す。開いているメモが無いときは隠さない（`test_list_shows_only_when_needed`）
 - **カテゴリを選ぶと、2 段目にそのカテゴリのメモのタブ（`note_tabs`）を出す。**一覧から開くのが面倒だった（2026-12-29）。だからカテゴリのタブでは一覧を出さない。絞り込みは掛けず全部出す（一覧を隠していると消えたことに気づけない）。更新時刻では並べない（書くたびに動く）。QTabBar は未選択にできないので、開いているメモがこの段に無いときは `noneOpen` で選択の見た目を消し、クリックは `tabBarClicked` で受ける。題を変える処理は `_refresh_note` を通す。ロックで空にする（`test_note_tabs_open_with_one_click`）
+- **コピーは素の文字だけを渡す**（`PlainTextView`）。Qt の既定は HTML も入れ、ChatGPT に貼ると改行が 2 行になった（2026-12-29、`test_copy_is_plain_text_only`）。本文を見せる部品を足すときは QPlainTextEdit を直に使わない
 - **リンクは `textops.find_urls` で決め、http / https だけを開く**（`_open_link`。file: などは別のアプリの起動になりうる）。エディタの色付けは ExtraSelection で行う。QSyntaxHighlighter は使わない（色を付けるだけで `textChanged` が出て、更新日時が変わるおそれがある）。日本語は空白なしで続くので、URL は ASCII の字だけ拾う
 - **メモが絞り込みで一覧から消えたままにしない。**「シークレットだけ」・期間などが掛かったまま新しいメモを作ると、保存済みなのに一覧に出なかった（2026-10-26）。作るとき（`new_note` / `duplicate_note`）は `_show_even_if_filtered` で当てはまらない絞り込みを外す。開いているメモが絞り込みで外れたら、一覧の上の `hidden_banner` で知らせる。一覧を出すたびに作り直す（`set_list_visible`）
 - テストで `QTest.keyClicks` に日本語を渡さない。プロセスが何も出さずに落ちた（exit 127、2026-10-26）。`setText` と `textEdited.emit` を使う

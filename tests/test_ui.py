@@ -726,6 +726,22 @@ class UiTest(unittest.TestCase):
         ed.insertPlainText("x")
         self.assertEqual(ed.links(), [])
 
+    def test_copy_is_plain_text_only(self):
+        # HTML も渡していて、ChatGPT に貼ると改行が 2 行になった（2026-12-29）
+        from messertext.ui.history import HistoryDialog
+
+        w = self.make_window()
+        self.create(w)
+        note = self.add(w, "t", "一\n二\n\n四 😀")
+        w.save_now()
+        dlg = HistoryDialog(note, 16, True, w)
+        dlg.view.setPlainText(note.body)
+        for view in (w.editor, dlg.view):
+            view.selectAll()
+            data = view.createMimeDataFromSelection()
+            self.assertEqual(data.formats(), ["text/plain"])
+            self.assertEqual(data.text(), note.body)
+
     def test_line_ops(self):
         w = self.make_window()
         self.create(w)
